@@ -7,7 +7,10 @@ from enum import Enum
 import logging
 import math
 from pathlib import Path
-from typing import Any, Optional
+import re
+import threading
+import time
+from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 import cv2
@@ -45,6 +48,7 @@ _PAN_DOWNSCALE_WH = (160, 90)
 _PAN_MIN_TEXTURE_STD = 15.0
 _PAN_MIN_RESPONSE = 0.25
 _PAN_SHIFT_WIDTH_RATIO = 0.08
+_LIVE_READ_TIMEOUT_SEC = 15.0
 
 
 def _detect_camera_pan(
@@ -162,6 +166,70 @@ def _default_session_id(video_path: str | Path, is_stream: bool) -> str:
         tail = Path(parsed.path).stem if parsed.path and parsed.path != "/" else ""
         return _sanitize_session_id(tail or parsed.hostname or "stream")
     return _sanitize_session_id(Path(video_path).stem)
+
+
+def redact_url(url: str) -> str:
+    """Hide any ``user:password@`` part of a stream URL before it is stored or shown."""
+    return re.sub(r"(?<=://)[^/\s]*@", "***@", url)
+
+
+class _LatestFrameCapture:
+    """Drain a live source on a background thread so inference always sees the newest frame.
+
+    Inference is slower than a camera, so reading frames one by one would fall
+    further behind the longer the stream runs.
+    """
+
+    def __init__(self, source: str) -> None:
+        self._cap = cv2.VideoCapture(source)
+        self._cond = threading.Condition()
+        self._frame: Optional[np.ndarray] = None
+        self._ended = False
+        self._stop = False
+        self._fps = 0.0
+        self._thread: Optional[threading.Thread] = None
+        if self._cap.isOpened():
+            self._fps = float(self._cap.get(cv2.CAP_PROP_FPS))
+            self._thread = threading.Thread(target=self._drain, daemon=True)
+            self._thread.start()
+
+    def _drain(self) -> None:
+        try:
+            while not self._stop:
+                ret, frame = self._cap.read()
+                if not ret or frame is None:
+                    break
+                with self._cond:
+                    self._frame = frame
+                    self._cond.notify_all()
+        finally:
+            with self._cond:
+                self._ended = True
+                self._cond.notify_all()
+            # Released here so it never races a read() still running on this thread.
+            self._cap.release()
+
+    def isOpened(self) -> bool:
+        return self._thread is not None
+
+    def get(self, prop_id: int) -> float:
+        return self._fps if prop_id == cv2.CAP_PROP_FPS else 0.0
+
+    def read(self) -> tuple[bool, Optional[np.ndarray]]:
+        with self._cond:
+            self._cond.wait_for(
+                lambda: self._frame is not None or self._ended,
+                timeout=_LIVE_READ_TIMEOUT_SEC,
+            )
+            frame, self._frame = self._frame, None
+        return frame is not None, frame
+
+    def release(self) -> None:
+        self._stop = True
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+        else:
+            self._cap.release()
 
 
 def _normalize_stream_fps(raw_fps: float) -> tuple[float, bool]:
@@ -797,8 +865,15 @@ class VideoLoadingPipeline:
         session_id: Optional[str] = None,
         max_seconds: Optional[float] = None,
         roi_profile: Optional[str] = None,
+        on_frame: Optional[Callable[[np.ndarray, str, float, int], bool]] = None,
+        live: bool = False,
     ) -> TruckSessionReport:
-        """Analyze a JCB timber loading video or RTSP/HTTP stream and save snapshots + JSON report."""
+        """Analyze a JCB timber loading video or RTSP/HTTP stream and save snapshots + JSON report.
+
+        ``on_frame(annotated_bgr, state, timestamp_sec, count)`` is called after each
+        analyzed frame; returning False stops the run and still writes the report.
+        ``live`` analyzes only the newest frame and times events by the wall clock.
+        """
         if max_seconds is not None and max_seconds <= 0.0:
             raise ValueError(f"max_seconds must be positive when provided, got {max_seconds}")
 
@@ -824,9 +899,11 @@ class VideoLoadingPipeline:
         base_out_dir, snapshots_dir, reports_dir = _resolve_output_dirs(self.config, output_dir)
         detector = self._ensure_detector()
 
-        cap = cv2.VideoCapture(source_str)
+        public_source = redact_url(source_str) if is_stream else source_str
+        cap = _LatestFrameCapture(source_str) if live else cv2.VideoCapture(source_str)
         if not cap.isOpened():
-            raise RuntimeError(f"Failed to open video capture for: {source_str}")
+            cap.release()
+            raise RuntimeError(f"Failed to open video capture for: {public_source}")
 
         raw_fps = float(cap.get(cv2.CAP_PROP_FPS))
         source_fps, fps_clamped = _normalize_stream_fps(raw_fps)
@@ -855,6 +932,10 @@ class VideoLoadingPipeline:
         grapple_roi_frames = 0
         pan_paused_frames = 0
         stopped_by_max_seconds = False
+        stopped_by_request = False
+        started_at = time.monotonic()
+        next_due = started_at
+        outside_since = 0.0
         counting_mode = str(self.config.video.counting_mode)
         event_count_sources: list[str] = []
         bed_delta_logged = 0
@@ -877,12 +958,17 @@ class VideoLoadingPipeline:
 
         try:
             while True:
-                timestamp_sec = float(frame_idx) / source_fps
+                if live:
+                    time.sleep(max(0.0, next_due - time.monotonic()))
+                    next_due = time.monotonic() + 1.0 / target_fps
+                    timestamp_sec = time.monotonic() - started_at
+                else:
+                    timestamp_sec = float(frame_idx) / source_fps
                 if max_seconds is not None and timestamp_sec >= float(max_seconds):
                     stopped_by_max_seconds = True
                     break
 
-                if frame_idx % frame_step != 0:
+                if not live and frame_idx % frame_step != 0:
                     grabbed = cap.grab()
                     if not grabbed:
                         break
@@ -1017,7 +1103,16 @@ class VideoLoadingPipeline:
                             outside_clear_frames = 0
                         else:
                             outside_clear_frames += 1
-                            if outside_clear_frames >= clear_hold_frames:
+                            if outside_clear_frames == 1:
+                                outside_since = timestamp_sec
+                            # Live frames arrive at the speed of inference, so hold by time.
+                            hold_done = (
+                                timestamp_sec - outside_since
+                                >= float(self.config.video.clear_hold_seconds)
+                                if live
+                                else outside_clear_frames >= clear_hold_frames
+                            )
+                            if hold_done:
                                 clear_events_count += 1
                                 display_state = LoadingState.CLEAR
                                 snap_file = snapshots_dir / f"{sess_id}_clear_{clear_events_count}.jpg"
@@ -1084,7 +1179,7 @@ class VideoLoadingPipeline:
                                 outside_clear_frames = 0
                                 peak_held_candidate = None
 
-                if video_writer is not None:
+                if video_writer is not None or on_frame is not None:
                     annotated_frame = self._annotate_video_frame(
                         frame_bgr=frame_bgr,
                         roi_polygon=roi_polygon,
@@ -1093,7 +1188,13 @@ class VideoLoadingPipeline:
                         timestamp_sec=timestamp_sec,
                         total_count=len(logs),
                     )
-                    video_writer.write(annotated_frame)
+                    if video_writer is not None:
+                        video_writer.write(annotated_frame)
+                    if on_frame is not None and not on_frame(
+                        annotated_frame, display_state.value, timestamp_sec, len(logs)
+                    ):
+                        stopped_by_request = True
+                        break
 
                 frame_idx += 1
         finally:
@@ -1198,6 +1299,8 @@ class VideoLoadingPipeline:
             "is_stream": is_stream,
             "max_seconds": max_seconds,
             "stopped_by_max_seconds": stopped_by_max_seconds,
+            "stopped_by_request": stopped_by_request,
+            "live": live,
             "roi_profile": resolved_roi_profile,
             "roi_polygon": roi_polygon.tolist() if roi_polygon is not None else [],
             "counting_mode": counting_mode,
@@ -1221,7 +1324,7 @@ class VideoLoadingPipeline:
 
         report = TruckSessionReport(
             session_id=sess_id,
-            source_file=source_str,
+            source_file=public_source,
             total_count=len(logs),
             median_length_m=round(float(median_length_m), 4),
             median_diameter_cm=round(float(median_diameter_cm), 2),

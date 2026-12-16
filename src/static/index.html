@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Timber Loading Check</title>
+<style>
+  :root { --bg:#f6f5f2; --card:#fff; --ink:#1f2421; --muted:#667067; --line:#dcd9d1;
+          --accent:#2f6b45; --warn-bg:#fff3d6; --warn-line:#e0a92e; --bad:#a32d23; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.45 system-ui,"Segoe UI",sans-serif; background:var(--bg); color:var(--ink); }
+  header { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:14px 24px;
+           background:var(--card); border-bottom:1px solid var(--line); }
+  h1 { margin:0; font-size:19px; }
+  #health { color:var(--muted); font-size:13px; }
+  main { max-width:1100px; margin:0 auto; padding:20px 16px 48px; }
+  nav { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:16px; }
+  button { font:inherit; padding:8px 16px; border:1px solid var(--line); border-radius:6px;
+           background:var(--card); cursor:pointer; }
+  button.primary, nav button[aria-selected="true"] { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:disabled { opacity:.5; cursor:default; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:16px; margin-bottom:16px; }
+  .row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  input[type=text] { flex:1 1 320px; font:inherit; padding:8px; border:1px solid var(--line); border-radius:6px; }
+  select, input[type=file] { font:inherit; }
+  .hint { color:var(--muted); font-size:13px; margin:10px 0 0; }
+  .warn { background:var(--warn-bg); border:1px solid var(--warn-line); border-radius:6px; padding:10px 12px; margin-bottom:12px; }
+  .error { color:var(--bad); margin-top:10px; }
+  .stats { display:flex; flex-wrap:wrap; gap:12px; margin-bottom:12px; }
+  .stat { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 18px; min-width:130px; }
+  .stat b { display:block; font-size:28px; }
+  .stat span { color:var(--muted); font-size:13px; }
+  img.full { display:block; max-width:100%; border:1px solid var(--line); border-radius:8px; margin-bottom:12px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); gap:12px; }
+  .grid .card { margin:0; }
+  .grid img { max-width:100%; max-height:160px; margin:6px 6px 0 0; border-radius:4px; }
+  [hidden] { display:none !important; }
+  svg.editor { display:block; width:100%; border:1px solid var(--line); border-radius:8px; margin-bottom:12px;
+               cursor:crosshair; touch-action:none; user-select:none; }
+  svg.editor circle { fill:transparent; stroke-width:2.5px; vector-effect:non-scaling-stroke; }
+  svg.editor .stack circle { stroke:#2bd14f; }
+  svg.editor .floor circle { stroke:#2f9bff; }
+  svg.editor .thin circle { stroke:#ff7a00; }
+  svg.editor .added circle { stroke:#ffe600; }
+  svg.editor .dot circle { fill:#2f9bff; fill-opacity:.55; }
+  svg.editor .removed circle { stroke:#ff2d2d; stroke-dasharray:6 5; fill:none; }
+  svg.editor text { fill:#fff; stroke:#000; stroke-width:3px; paint-order:stroke; vector-effect:non-scaling-stroke;
+                    text-anchor:middle; dominant-baseline:central; pointer-events:none; }
+  svg.editor .removed text { fill:#ff8080; }
+  svg.editor .preview { stroke:#ffe600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Timber Loading Check</h1>
+  <div id="health">Loading models…</div>
+</header>
+<main>
+  <nav role="tablist">
+    <button role="tab" data-tab="rear" aria-selected="true">Rear stack photo</button>
+    <button role="tab" data-tab="tags" aria-selected="false">Yard tags photo</button>
+    <button role="tab" data-tab="video" aria-selected="false">Loading video</button>
+    <button role="tab" data-tab="live" aria-selected="false">Live camera</button>
+  </nav>
+
+  <section id="tab-rear">
+    <form class="card" id="rear-form">
+      <div class="row">
+        <input type="file" id="rear-file" accept="image/*" required>
+        <button class="primary">Count logs</button>
+      </div>
+      <p class="hint">A photo of the loaded truck from behind, with the cut ends facing the camera.</p>
+      <div class="error" hidden></div>
+    </form>
+    <div id="rear-result"></div>
+  </section>
+
+  <section id="tab-tags" hidden>
+    <form class="card" id="tags-form">
+      <div class="row">
+        <input type="file" id="tags-file" accept="image/*" required>
+        <button class="primary">Find tags</button>
+      </div>
+      <p class="hint">A yard photo showing the yellow round tags on the log ends.</p>
+      <div class="error" hidden></div>
+    </form>
+    <div id="tags-result"></div>
+  </section>
+
+  <section id="tab-video" hidden>
+    <form class="card" id="video-form">
+      <div class="row">
+        <input type="file" id="video-file" accept="video/*" required>
+        <label>Camera angle <select class="roi"></select></label>
+        <button class="primary">Analyze video</button>
+      </div>
+      <p class="hint">Frames appear as they are analyzed. On a computer without a GPU this is slower than playback.</p>
+      <div class="error" hidden></div>
+    </form>
+  </section>
+
+  <section id="tab-live" hidden>
+    <form class="card" id="live-form">
+      <div class="row">
+        <input type="text" id="live-url" placeholder="rtsp://user:password@camera-address:554/stream" required>
+        <label>Camera angle <select class="roi"></select></label>
+        <button class="primary">Start live view</button>
+      </div>
+      <p class="hint">Takes an RTSP or HTTP camera address. A phone camera app that serves a video address also works.</p>
+      <div class="error" hidden></div>
+    </form>
+  </section>
+
+  <div id="monitor" hidden>
+    <div class="warn">Experimental: the loading count has not been validated. Check it by hand.</div>
+    <div class="stats">
+      <div class="stat"><b id="m-count">0</b><span>logs counted</span></div>
+      <div class="stat"><b id="m-state">–</b><span>loading state</span></div>
+      <div class="stat"><b id="m-time">0 s</b><span>time analyzed</span></div>
+    </div>
+    <div class="row" style="margin-bottom:12px">
+      <button id="stop" type="button">Stop</button>
+      <span id="m-status"></span>
+    </div>
+    <img class="full" id="m-frame" alt="Latest analyzed frame" hidden>
+    <div id="m-report"></div>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+// Server text is only ever set through textContent, never parsed as HTML.
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+  node.append(...children);
+  return node;
+}
+const stat = (value, label) => el("div", {class: "stat"}, el("b", {}, String(value)), el("span", {}, label));
+const warn = (text) => el("div", {class: "warn"}, text);
+const picture = (src, alt) => el("a", {href: src, target: "_blank"}, el("img", {class: "full", src, alt}));
+
+async function api(url, options) {
+  const response = await fetch(url, options);
+  const body = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = body && body.detail;
+    throw new Error(typeof detail === "string" ? detail : `Request failed (${response.status})`);
+  }
+  return body;
+}
+
+function showError(form, message) {
+  const box = form.querySelector(".error");
+  box.textContent = message;
+  box.hidden = !message;
+}
+
+function onSubmit(formId, work) {
+  const form = $(formId);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = form.querySelector("button");
+    const label = button.textContent;
+    button.disabled = true;
+    button.textContent = "Working…";
+    showError(form, "");
+    try { await work(form); }
+    catch (error) { showError(form, error.message); }
+    finally { button.disabled = false; button.textContent = label; }
+  });
+}
+
+function fileBody(inputId) {
+  const body = new FormData();
+  body.append("file", $(inputId).files[0]);
+  return body;
+}
+
+document.querySelectorAll("nav button").forEach((button) => {
+  button.addEventListener("click", () => {
+    document.querySelectorAll("nav button").forEach((other) => {
+      const selected = other === button;
+      other.setAttribute("aria-selected", String(selected));
+      $(`tab-${other.dataset.tab}`).hidden = !selected;
+    });
+    $("monitor").hidden = !(hasSession && ["video", "live"].includes(button.dataset.tab));
+  });
+});
+
+onSubmit("rear-form", async () => {
+  $("rear-result").replaceChildren();
+  const data = await api("/analyze/rear-image", {method: "POST", body: fileBody("rear-file")});
+  const methods = data.metadata.detection_method;
+  const shapeOnly = methods.total - methods.primary;
+  const nodes = [warn("Draft count. Check it on the photo below, then save the checked count.")];
+  if (methods.total > 0 && methods.primary === 0) {
+    nodes.push(warn(`The AI model found no logs here. All ${methods.total} marks come from shape-finding, `
+      + "which also marks round shapes in photos with no timber."));
+  }
+  nodes.push(
+    rearEditor(data, [stat(methods.primary, "found by AI model"), stat(shapeOnly, "found by shape only")]),
+    el("p", {},
+      el("a", {href: data.annotated_image_path, target: "_blank"}, "Open annotated image"), " · ",
+      el("a", {href: data.report_path, target: "_blank"}, "Open full report (JSON)")));
+  $("rear-result").replaceChildren(...nodes);
+});
+
+function svgEl(tag, attrs = {}, ...children) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+  node.append(...children);
+  return node;
+}
+
+// Editable view of a rear result: click to remove, restore or add a log; drag to draw one.
+function rearEditor(data, extraStats) {
+  const width = data.metadata.image_width;
+  const height = data.metadata.image_height;
+  const typical = data.median_diameter_px || Math.min(width, height) * 0.07;
+  const marks = data.logs.map((log) => ({
+    id: log.log_id, x: log.center_xy[0], y: log.center_xy[1], d: log.diameter_px,
+    location: log.location, thin: log.size_flag === "THIN", added: false, removed: false,
+  }));
+
+  const layer = svgEl("g");
+  const preview = svgEl("circle", {class: "preview", r: 0});
+  const svg = svgEl("svg", {class: "editor", viewBox: `0 0 ${width} ${height}`},
+    svgEl("image", {href: data.source_image_url, width, height}), layer, preview);
+
+  const total = stat(0, "logs (draft)");
+  const stack = stat(0, "in the stack");
+  const floor = stat(0, "on the floor");
+  const thin = stat(0, "thin (stack only)");
+  const kind = el("select", {},
+    el("option", {value: "stack"}, "stack log"), el("option", {value: "floor"}, "floor log"));
+  const save = el("button", {type: "button", class: "primary"}, "Save checked count");
+  const status = el("span", {});
+
+  const show = (box, value) => { box.firstChild.textContent = String(value); };
+
+  function draw() {
+    const kept = marks.filter((mark) => !mark.removed);
+    show(total, kept.length);
+    show(stack, kept.filter((mark) => mark.location === "stack").length);
+    show(floor, kept.filter((mark) => mark.location === "floor").length);
+    show(thin, kept.filter((mark) => mark.thin).length);
+    let number = 0;  // only kept logs are numbered, so the last number equals the count
+    layer.replaceChildren(...marks.map((mark) => {
+      const names = [mark.location, mark.thin && "thin", mark.added && "added",
+        !mark.d && "dot", mark.removed && "removed"].filter(Boolean).join(" ");
+      const radius = mark.d ? mark.d / 2 : typical * 0.16;
+      const label = svgEl("text", {x: mark.x, y: mark.y, "font-size": typical * 0.26});
+      label.textContent = mark.removed ? "✕" : String(++number);
+      return svgEl("g", {class: names}, svgEl("circle", {cx: mark.x, cy: mark.y, r: radius}), label);
+    }));
+  }
+
+  function changed() {
+    total.lastChild.textContent = "logs (edited)";
+    const added = marks.filter((mark) => mark.added).length;
+    const removed = marks.filter((mark) => mark.removed).length;
+    status.textContent = `Not saved · ${added} added, ${removed} removed`;
+    draw();
+  }
+
+  const toImage = (event) => new DOMPoint(event.clientX, event.clientY)
+    .matrixTransform(svg.getScreenCTM().inverse());
+  const add = (x, y, d) => marks.push({x, y, d, location: kind.value, thin: false, added: true, removed: false});
+
+  function click(point) {
+    const hits = marks
+      .map((mark) => ({mark, gap: Math.hypot(mark.x - point.x, mark.y - point.y)}))
+      .filter(({mark, gap}) => gap <= Math.max(mark.d ? mark.d / 2 : 0, typical * 0.3))
+      .sort((a, b) => (a.mark.removed - b.mark.removed) || (a.gap - b.gap));
+    if (!hits.length) {
+      add(point.x, point.y, kind.value === "stack" ? typical : null);
+    } else if (hits[0].mark.added) {
+      marks.splice(marks.indexOf(hits[0].mark), 1);
+    } else {
+      hits[0].mark.removed = !hits[0].mark.removed;
+    }
+  }
+
+  let start = null;
+  let dragged = false;
+  svg.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    start = {point: toImage(event), x: event.clientX, y: event.clientY};
+    dragged = false;
+    svg.setPointerCapture(event.pointerId);
+  });
+  svg.addEventListener("pointermove", (event) => {
+    if (!start) return;
+    dragged = dragged || Math.hypot(event.clientX - start.x, event.clientY - start.y) > 6;
+    if (!dragged) return;
+    const point = toImage(event);
+    preview.setAttribute("cx", start.point.x);
+    preview.setAttribute("cy", start.point.y);
+    preview.setAttribute("r", Math.hypot(point.x - start.point.x, point.y - start.point.y));
+  });
+  svg.addEventListener("pointercancel", () => { start = null; preview.setAttribute("r", 0); });
+  svg.addEventListener("pointerup", (event) => {
+    if (!start) return;
+    const {point} = start;
+    start = null;
+    preview.setAttribute("r", 0);
+    const inside = point.x >= 0 && point.y >= 0 && point.x <= width && point.y <= height;
+    if (!inside) return;
+    if (dragged) {
+      const end = toImage(event);
+      add(point.x, point.y, 2 * Math.hypot(end.x - point.x, end.y - point.y));
+    } else {
+      click(point);
+    }
+    changed();
+  });
+
+  save.addEventListener("click", async () => {
+    save.disabled = true;
+    status.textContent = "Saving…";
+    try {
+      const result = await api("/corrections/rear", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          session_id: data.session_id,
+          removed_log_ids: marks.filter((mark) => mark.removed).map((mark) => mark.id),
+          marks: marks.filter((mark) => !mark.removed).map((mark) => ({
+            x: mark.x, y: mark.y, diameter_px: mark.d, location: mark.location,
+            source: mark.added ? "added" : "detected",
+          })),
+        }),
+      });
+      total.lastChild.textContent = "logs (checked)";
+      status.replaceChildren(`Saved: ${result.total} logs. `,
+        el("a", {href: result.saved_url, target: "_blank"}, "Open record"),
+        result.labels_url ? " · Training labels saved too."
+          : ` · No training labels yet: ${result.unsized} log(s) have no outline. Click each blue dot to `
+            + "remove it, then drag a circle over that log's end and save again.");
+    } catch (error) {
+      status.textContent = `Not saved: ${error.message}`;
+    } finally {
+      save.disabled = false;
+    }
+  });
+
+  draw();
+  return el("div", {},
+    el("div", {class: "stats"}, total, stack, floor, thin, ...extraStats),
+    el("p", {class: "hint"}, "Click a mark to remove it (click again to restore). Click a missed log to add it, "
+      + "or drag from its centre to its edge to draw it to size."),
+    el("div", {class: "row", style: "margin:10px 0"}, el("label", {}, "Adding: ", kind), save, status),
+    svg);
+}
+
+onSubmit("tags-form", async () => {
+  $("tags-result").replaceChildren();
+  const data = await api("/analyze/tags", {method: "POST", body: fileBody("tags-file")});
+  const cards = data.tags.map((tag) => {
+    const card = el("div", {class: "card"}, el("b", {}, `Tag #${tag.tag_id}`));
+    const text = [tag.tag_ocr_text, tag.painted_id_ocr_text].filter(Boolean).join(" · ");
+    if (text) card.append(el("div", {}, `Read as: ${text}`));
+    card.append(el("div", {}, ...[tag.crop_path, tag.painted_id_crop_path].filter(Boolean)
+      .map((src) => el("img", {src, alt: `Tag ${tag.tag_id} crop`}))));
+    return card;
+  });
+  const nodes = [];
+  if (data.metadata.ocr_backend === "none") {
+    nodes.push(warn("Text reading is not installed, so IDs are shown as picture crops only."));
+  }
+  nodes.push(
+    el("div", {class: "stats"}, stat(data.tagged_log_count, "tags found")),
+    picture(data.annotated_image_path, "Annotated yard photo"),
+    el("div", {class: "grid"}, ...cards));
+  $("tags-result").replaceChildren(...nodes);
+});
+
+let hasSession = false;
+let polling = false;
+let shownFrames = -1;
+
+function render(session) {
+  const running = session.status === "starting" || session.status === "running";
+  $("m-count").textContent = session.count;
+  $("m-state").textContent = session.state;
+  $("m-time").textContent = `${session.timestamp_sec} s`;
+  $("stop").disabled = !running;
+  $("m-status").textContent = {
+    starting: `Opening ${session.source}…`,
+    running: `Analyzing ${session.source}`,
+    done: `Finished: ${session.source}`,
+    error: `Failed: ${session.error}`,
+  }[session.status];
+  if (session.frames > 0 && session.frames !== shownFrames) {
+    shownFrames = session.frames;
+    $("m-frame").src = `/live/frame.jpg?n=${session.frames}&t=${Date.now()}`;
+    $("m-frame").hidden = false;
+  }
+  if (session.status === "done") {
+    const report = session.report;
+    const nodes = [el("h3", {}, `Final count: ${report.total_count}`)];
+    if (session.frames === 0) {
+      nodes.push(warn("No video frames could be read from this source."));
+    } else if (report.metadata.live && !report.metadata.stopped_by_request) {
+      nodes.push(warn("The camera stopped sending video. Start the live view again to reconnect."));
+    }
+    nodes.push(...report.snapshot_paths.map((src) => picture(src, "Counting event")));
+    nodes.push(el("p", {}, el("a", {href: report.report_path, target: "_blank"}, "Open full report (JSON)")));
+    $("m-report").replaceChildren(...nodes);
+  }
+  return running;
+}
+
+async function poll() {
+  if (polling) return;
+  polling = true;
+  try {
+    while (render(await api("/live"))) await new Promise((resolve) => setTimeout(resolve, 500));
+  } catch (error) {
+    $("m-status").textContent = `Lost contact with the server: ${error.message}`;
+  } finally {
+    polling = false;
+  }
+}
+
+function watch(session) {
+  hasSession = true;
+  shownFrames = -1;
+  $("m-frame").hidden = true;
+  $("m-report").replaceChildren();
+  $("monitor").hidden = false;
+  render(session);
+  poll();
+}
+
+const roi = (form) => form.querySelector(".roi").value || null;
+
+onSubmit("video-form", async (form) => {
+  const query = roi(form) ? `?roi_profile=${encodeURIComponent(roi(form))}` : "";
+  watch(await api(`/live/video${query}`, {method: "POST", body: fileBody("video-file")}));
+});
+
+onSubmit("live-form", async (form) => {
+  watch(await api("/live/stream", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({rtsp_url: $("live-url").value, roi_profile: roi(form)}),
+  }));
+});
+
+$("stop").addEventListener("click", async () => {
+  $("stop").disabled = true;
+  $("m-status").textContent = "Stopping…";
+  await api("/live/stop", {method: "POST"});
+  poll();
+});
+
+document.querySelectorAll("select.roi").forEach((select) => {
+  select.append(
+    el("option", {value: ""}, "Default"),
+    el("option", {value: "landscape_side"}, "Side, landscape"),
+    el("option", {value: "portrait_side"}, "Side, portrait"),
+    el("option", {value: "overhead"}, "Overhead"));
+});
+
+api("/health")
+  .then((data) => { $("health").textContent = `Ready · ${data.device.toUpperCase()} · ${data.mode} model`; })
+  .catch((error) => { $("health").textContent = `Model failed to load: ${error.message}`; });
+
+// Reattach if the page is reloaded while an analysis is running.
+api("/live").then((session) => {
+  if (session.status === "starting" || session.status === "running") watch(session);
+}).catch(() => {});
+</script>
+</body>
+</html>

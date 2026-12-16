@@ -842,13 +842,14 @@ class RearAuditPipeline:
                 pts = np.round(cand.rect_box).astype(np.int32).reshape((-1, 1, 2))
                 cv2.polylines(canvas, [pts], True, color, circle_thickness, lineType=cv2.LINE_AA)
             else:
-                radius = max(4, int(round(0.5 * record.diameter_px)))
+                radius = max(4, int(round(0.5 * cand.diameter_px)))
                 cv2.circle(canvas, (cx, cy), radius, color, circle_thickness, lineType=cv2.LINE_AA)
                 cv2.circle(canvas, (cx, cy), max(2, int(round(3 * scale))), color, -1, lineType=cv2.LINE_AA)
 
-            tag = f"#{record.log_id} {int(round(record.diameter_px))}px"
-            if cand.method == "floor_pole":
-                tag = f"{tag} POLE"
+            if record.location == "floor":
+                tag = f"#{record.log_id} FLOOR"
+            else:
+                tag = f"#{record.log_id} {int(round(cand.diameter_px))}px"
             if is_thin:
                 tag = f"{tag} THIN"
 
@@ -882,7 +883,9 @@ class RearAuditPipeline:
 
         ratio = self.config.rear_audit.thin_diameter_ratio
         banner_text = (
-            f"Rear Audit [{session_id}] | Logs: {len(logs)} | "
+            f"Rear Audit [{session_id}] | Logs: {len(logs)} "
+            f"(stack {len(logs) - method_counts['floor_pole']}, "
+            f"floor {method_counts['floor_pole']}) | "
             f"Median: {median_diameter_px:.1f}px | "
             f"Thin (<{ratio:.2f}x): {thin_count} | "
             f"Det: P={method_counts['primary']} H={method_counts['hough']} "
@@ -1095,32 +1098,38 @@ class RearAuditPipeline:
         floor_poles_ordered = sorted(floor_poles, key=lambda c: c.center_xy[0])
         ordered_candidates = stack_candidates + floor_poles_ordered
 
-        diameters = [cand.diameter_px for cand in ordered_candidates]
-        _, median_diameter_px, flags = classify_batch_sizes(
+        # Floor logs are counted but not sized, so they stay out of the median and thin check.
+        diameters = [cand.diameter_px for cand in stack_candidates]
+        _, median_diameter_px, stack_flags = classify_batch_sizes(
             lengths=[1.0] * len(diameters),
             diameters=diameters,
             short_ratio=0.0,
             thin_ratio=float(self.config.rear_audit.thin_diameter_ratio),
         )
+        flags = list(stack_flags) + [None] * len(floor_poles_ordered)
 
         px_to_cm = self.config.rear_audit.pixel_to_cm
         logs: list[RearLogRecord] = []
         method_counts = {"primary": 0, "hough": 0, "contour": 0, "floor_pole": 0}
         for log_id, (cand, flag) in enumerate(zip(ordered_candidates, flags), start=1):
             method_counts[cand.method] += 1
+            on_floor = cand.method == "floor_pole"
             diameter_cm = (
                 round(cand.diameter_px * float(px_to_cm), 3)
-                if px_to_cm is not None
+                if px_to_cm is not None and not on_floor
                 else None
             )
             logs.append(
                 RearLogRecord(
                     log_id=log_id,
                     center_xy=(round(cand.center_xy[0], 2), round(cand.center_xy[1], 2)),
-                    diameter_px=round(cand.diameter_px, 2),
+                    location="floor" if on_floor else "stack",
+                    diameter_px=None if on_floor else round(cand.diameter_px, 2),
                     diameter_cm=diameter_cm,
                     size_flag=flag,
-                    confidence=round(cand.confidence, 4),
+                    confidence=(
+                        round(cand.confidence, 4) if cand.method == "primary" else None
+                    ),
                 )
             )
 

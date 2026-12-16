@@ -6,24 +6,31 @@ from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import threading
 from typing import Any, Optional
 from uuid import uuid4
 
+import cv2
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from src.corrections import RearCorrection, save_rear_correction, source_image_path
 from src.detector import TimberDetector
-from src.rear_audit import RearAuditPipeline
+from src.live import LiveSession
+from src.rear_audit import RearAuditPipeline, load_image_bgr
 from src.schemas import AppConfig, RearAuditReport, TruckSessionReport, load_settings
-from src.video_pipeline import VideoLoadingPipeline
+from src.tag_reader import TagReaderPipeline, TagReadReport
+from src.video_pipeline import VideoLoadingPipeline, redact_url
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "settings.yaml"
 STREAM_URL_PREFIXES = ("rtsp://", "rtsps://", "http://", "https://")
+INDEX_PAGE = Path(__file__).resolve().parent / "static" / "index.html"
 
 
 class StreamAnalyzeRequest(BaseModel):
@@ -33,6 +40,22 @@ class StreamAnalyzeRequest(BaseModel):
     max_seconds: Optional[float] = Field(default=30.0, gt=0.0)
     roi_profile: Optional[str] = None
     session_id: Optional[str] = None
+
+
+class LiveStreamRequest(StreamAnalyzeRequest):
+    """A stream to watch live; runs until stopped unless ``max_seconds`` is given."""
+
+    max_seconds: Optional[float] = Field(default=None, gt=0.0)
+
+
+def _require_stream_url(raw_url: str) -> str:
+    stream_url = raw_url.strip()
+    if not stream_url.lower().startswith(STREAM_URL_PREFIXES):
+        raise HTTPException(
+            status_code=400,
+            detail="rtsp_url must start with rtsp://, rtsps://, http://, or https://.",
+        )
+    return stream_url
 
 
 def _resolve_config_path(config_path: Optional[str | Path] = None) -> Path:
@@ -182,6 +205,23 @@ def _serialize_rear_report(
     return payload
 
 
+def _serialize_tag_report(
+    report: TagReadReport,
+    outputs_dir: Path,
+    source_filename: str,
+) -> dict[str, Any]:
+    """Convert local paths in ``TagReadReport`` into ``/outputs/...`` URLs."""
+    payload = report.model_dump()
+    payload["source_file"] = source_filename
+    payload.pop("crops_dir", None)
+    for key in ("annotated_image_path", "report_path"):
+        payload[key] = _to_output_url(payload.get(key), outputs_dir)
+    for tag in payload["tags"]:
+        for key in ("crop_path", "parent_end_crop_path", "painted_id_crop_path"):
+            tag[key] = _to_output_url(tag.get(key), outputs_dir)
+    return payload
+
+
 def create_app(
     config: Optional[AppConfig] = None,
     detector: Optional[TimberDetector] = None,
@@ -197,6 +237,8 @@ def create_app(
         (active_outputs / "snapshots").mkdir(parents=True, exist_ok=True)
         (active_outputs / "reports").mkdir(parents=True, exist_ok=True)
         yield
+        if fastapi_app.state.live is not None:
+            fastapi_app.state.live.stop(timeout=20.0)
 
     fastapi_app = FastAPI(
         title="Timber Loading CV Prototype API",
@@ -207,6 +249,8 @@ def create_app(
     fastapi_app.state.detector = detector
     fastapi_app.state.detector_lock = threading.Lock()
     fastapi_app.state.outputs_dir = outputs_dir
+    fastapi_app.state.live = None
+    live_lock = threading.Lock()
 
     fastapi_app.mount(
         "/outputs",
@@ -286,17 +330,33 @@ def create_app(
             except RuntimeError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-        return _serialize_rear_report(report, outputs_root, safe_name)
+            # Keep the upright, unmarked photo so the page can be corrected by hand.
+            source_path = source_image_path(outputs_root, report.session_id)
+            source_path.parent.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(source_path), load_image_bgr(upload_path))
+
+        payload = _serialize_rear_report(report, outputs_root, safe_name)
+        payload["source_image_url"] = _to_output_url(str(source_path), outputs_root)
+        return payload
+
+    @fastapi_app.post("/corrections/rear")
+    def correct_rear(correction: RearCorrection) -> dict[str, Any]:
+        """Save a hand-checked rear count, plus training labels when every log is outlined."""
+        outputs_root = _resolve_outputs_dir(get_config(fastapi_app))
+        try:
+            result = save_rear_correction(correction, outputs_root)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        for key in ("saved_url", "labels_url"):
+            result[key] = _to_output_url(result[key], outputs_root)
+        return result
 
     @fastapi_app.post("/analyze/stream")
     async def analyze_stream(payload: StreamAnalyzeRequest) -> dict[str, Any]:
         """Run event-triggered timber counting and sizing on an RTSP/HTTP stream."""
-        stream_url = payload.rtsp_url.strip()
-        if not stream_url.lower().startswith(STREAM_URL_PREFIXES):
-            raise HTTPException(
-                status_code=400,
-                detail="rtsp_url must start with rtsp://, rtsps://, http://, or https://.",
-            )
+        stream_url = _require_stream_url(payload.rtsp_url)
 
         cfg = get_config(fastapi_app)
         outputs_root = _resolve_outputs_dir(cfg)
@@ -319,6 +379,139 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         return _serialize_video_report(report, outputs_root, stream_url)
+
+    @fastapi_app.get("/", include_in_schema=False)
+    def index() -> FileResponse:
+        """Serve the upload-and-view demo page."""
+        return FileResponse(INDEX_PAGE, media_type="text/html")
+
+    @fastapi_app.post("/analyze/tags")
+    async def analyze_tags(file: UploadFile = File(...)) -> dict[str, Any]:
+        """Find yellow yard tags in a photo and return per-tag crops."""
+        cfg = get_config(fastapi_app)
+        outputs_root = _resolve_outputs_dir(cfg)
+        safe_name = _sanitize_filename(file.filename, "upload_tags.jpg")
+        session_id = f"{Path(safe_name).stem}_{uuid4().hex[:8]}"
+
+        with tempfile.TemporaryDirectory(prefix="timber_tags_") as tmp_dir:
+            upload_path = Path(tmp_dir) / safe_name
+            await _save_upload_to_path(file, upload_path)
+
+            pipeline = TagReaderPipeline(config=cfg)
+            try:
+                report = await run_in_threadpool(
+                    pipeline.process_image,
+                    upload_path,
+                    outputs_root,
+                    session_id,
+                )
+            except (FileNotFoundError, ValueError, OSError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return _serialize_tag_report(report, outputs_root, safe_name)
+
+    def _start_live(
+        source: str | Path,
+        label: str,
+        session_id: str,
+        roi_profile: Optional[str],
+        max_seconds: Optional[float] = None,
+        is_camera: bool = False,
+        cleanup_dir: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Start the single background session, refusing while another one runs."""
+        cfg = get_config(fastapi_app)
+        outputs_root = _resolve_outputs_dir(cfg)
+
+        def _run(session: LiveSession) -> dict[str, Any]:
+            try:
+                pipeline = VideoLoadingPipeline(config=cfg, detector=get_detector(fastapi_app))
+                report = pipeline.process_video(
+                    source,
+                    outputs_root,
+                    session_id,
+                    max_seconds=max_seconds,
+                    roi_profile=roi_profile,
+                    on_frame=session.on_frame,
+                    live=is_camera,
+                )
+                return _serialize_video_report(report, outputs_root, label)
+            finally:
+                if cleanup_dir:
+                    shutil.rmtree(cleanup_dir, ignore_errors=True)
+
+        with live_lock:
+            current = fastapi_app.state.live
+            if current is not None and current.active:
+                if cleanup_dir:
+                    shutil.rmtree(cleanup_dir, ignore_errors=True)
+                raise HTTPException(
+                    status_code=409,
+                    detail="An analysis is already running. Stop it first.",
+                )
+            session = LiveSession(label)
+            fastapi_app.state.live = session
+            session.start(_run)
+        return session.snapshot()
+
+    @fastapi_app.post("/live/stream")
+    def live_stream(payload: LiveStreamRequest) -> dict[str, Any]:
+        """Start watching an RTSP/HTTP camera stream."""
+        stream_url = _require_stream_url(payload.rtsp_url)
+        return _start_live(
+            stream_url,
+            label=redact_url(stream_url),
+            session_id=payload.session_id or f"live_{uuid4().hex[:8]}",
+            roi_profile=payload.roi_profile,
+            max_seconds=payload.max_seconds,
+            is_camera=True,
+        )
+
+    @fastapi_app.post("/live/video")
+    async def live_video(
+        file: UploadFile = File(...),
+        roi_profile: Optional[str] = Query(default=None),
+    ) -> dict[str, Any]:
+        """Analyze an uploaded clip in the background so its progress can be watched."""
+        safe_name = _sanitize_filename(file.filename, "upload_video.mp4")
+        tmp_dir = tempfile.mkdtemp(prefix="timber_live_")
+        upload_path = Path(tmp_dir) / safe_name
+        try:
+            await _save_upload_to_path(file, upload_path)
+        except BaseException:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+        return _start_live(
+            upload_path,
+            label=safe_name,
+            session_id=f"{Path(safe_name).stem}_{uuid4().hex[:8]}",
+            roi_profile=roi_profile,
+            cleanup_dir=tmp_dir,
+        )
+
+    @fastapi_app.get("/live")
+    def live_status() -> dict[str, Any]:
+        """Report progress of the current or most recent background analysis."""
+        session = fastapi_app.state.live
+        return session.snapshot() if session is not None else {"status": "idle"}
+
+    @fastapi_app.get("/live/frame.jpg")
+    def live_frame() -> Response:
+        """Return the newest annotated frame."""
+        session = fastapi_app.state.live
+        jpeg = session.jpeg if session is not None else None
+        if jpeg is None:
+            raise HTTPException(status_code=404, detail="No frame yet.")
+        return Response(jpeg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @fastapi_app.post("/live/stop")
+    def live_stop() -> dict[str, Any]:
+        """Stop the running analysis; its report is still written."""
+        session = fastapi_app.state.live
+        if session is None:
+            return {"status": "idle"}
+        session.stop()
+        return session.snapshot()
 
     return fastapi_app
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import time
 from pathlib import Path
 
 import cv2
@@ -274,3 +275,136 @@ def test_analyze_stream_endpoint_and_validation(tmp_path: Path, monkeypatch) -> 
         )
         assert bad_profile.status_code == 400
 
+
+
+def _wait_for_live(client: TestClient, timeout_sec: float = 20.0) -> dict:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        data = client.get("/live").json()
+        if data["status"] in ("done", "error"):
+            return data
+        time.sleep(0.05)
+    raise AssertionError("live session did not finish")
+
+
+def test_demo_page_and_tag_endpoint(tmp_path: Path) -> None:
+    """GET / serves the demo page and POST /analyze/tags handles good and bad photos."""
+    app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        page = client.get("/")
+        assert page.status_code == 200
+        assert "Timber Loading Check" in page.text
+
+        resp = client.post(
+            "/analyze/tags",
+            files={"file": ("yard.jpg", io.BytesIO(_encode_dummy_jpg_bytes()), "image/jpeg")},
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["tagged_log_count"] == 0
+        assert data["annotated_image_path"].startswith("/outputs/")
+
+        bad = client.post("/analyze/tags", files={"file": ("x.jpg", io.BytesIO(b"no"), "image/jpeg")})
+        assert bad.status_code == 400
+
+
+def test_live_video_reports_progress_and_result(tmp_path: Path) -> None:
+    """POST /live/video runs in the background and exposes a frame and the final report."""
+    app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
+    vid_bytes = _encode_dummy_mp4_bytes(tmp_path, num_frames=3)
+
+    with TestClient(app) as client:
+        assert client.get("/live").json() == {"status": "idle"}
+        assert client.get("/live/frame.jpg").status_code == 404
+
+        resp = client.post("/live/video", files={"file": ("clip.mp4", io.BytesIO(vid_bytes), "video/mp4")})
+        assert resp.status_code == 200, resp.text
+
+        data = _wait_for_live(client)
+        assert data["status"] == "done", data["error"]
+        assert data["frames"] == 3
+        assert data["report"]["total_count"] == 2
+        assert client.get("/live/frame.jpg").headers["content-type"] == "image/jpeg"
+
+
+def test_live_stream_stop_busy_and_redaction(tmp_path: Path, monkeypatch) -> None:
+    """A live stream runs until stopped, refuses a second start, and hides credentials."""
+
+    class _EndlessCapture:
+        def __init__(self, source: str) -> None:
+            pass
+
+        def isOpened(self) -> bool:
+            return True
+
+        def get(self, prop_id: int) -> float:
+            return 25.0
+
+        def read(self):
+            time.sleep(0.02)
+            return True, np.full((240, 320, 3), 50, dtype=np.uint8)
+
+        def release(self) -> None:
+            return None
+
+    monkeypatch.setattr("src.video_pipeline.cv2.VideoCapture", _EndlessCapture)
+    cfg = _build_test_config(tmp_path)
+    cfg.video.target_fps = 20.0
+    cfg.video.clear_hold_seconds = 0.2
+    app = create_app(config=cfg, detector=_StubApiDetector())  # type: ignore[arg-type]
+    request = {"rtsp_url": "rtsp://admin:s3cret@camera.local/stream"}
+
+    with TestClient(app) as client:
+        assert client.post("/live/stream", json={"rtsp_url": "ftp://x"}).status_code == 400
+        assert client.post("/live/stream", json=request).status_code == 200
+        assert client.post("/live/stream", json=request).status_code == 409
+
+        deadline = time.monotonic() + 20.0
+        while client.get("/live").json()["count"] < 2:
+            assert time.monotonic() < deadline, client.get("/live").json()
+            time.sleep(0.05)
+
+        client.post("/live/stop")
+        data = _wait_for_live(client)
+
+    assert data["status"] == "done", data["error"]
+    assert data["report"]["metadata"]["stopped_by_request"] is True
+    assert data["report"]["metadata"]["live"] is True
+    assert "s3cret" not in str(data)
+    report_file = tmp_path / "outputs" / "reports" / Path(data["report"]["report_path"]).name
+    assert "s3cret" not in report_file.read_text(encoding="utf-8")
+
+
+def test_rear_correction_saves_checked_count_and_labels(tmp_path: Path) -> None:
+    """Corrections keep the hand count; labels are written only when every log is outlined."""
+    app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
+    stack = {"x": 80, "y": 100, "diameter_px": 48, "location": "stack", "source": "detected"}
+    dot = {"x": 200, "y": 200, "diameter_px": None, "location": "floor", "source": "added"}
+    corrections = tmp_path / "outputs" / "corrections"
+    labels = corrections / "labels" / "fix1.txt"
+
+    with TestClient(app) as client:
+        audit = client.post(
+            "/analyze/rear-image?session_id=fix1",
+            files={"file": ("r.jpg", io.BytesIO(_encode_dummy_jpg_bytes()), "image/jpeg")},
+        ).json()
+        assert client.get(audit["source_image_url"]).status_code == 200
+
+        body = {"session_id": "fix1", "marks": [stack, dot], "removed_log_ids": [2]}
+        data = client.post("/corrections/rear", json=body).json()
+        assert (data["total"], data["stack"], data["floor"], data["removed"]) == (2, 1, 1, 1)
+        assert data["labels_url"] is None and data["unsized"] == 1
+        assert not labels.exists()
+        assert client.get(data["saved_url"]).json()["total"] == 2
+
+        body["marks"] = [stack, {**dot, "diameter_px": 30}]
+        data = client.post("/corrections/rear", json=body).json()
+        assert data["labels_url"].startswith("/outputs/")
+        lines = labels.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 2 and lines[0].startswith("2 ")
+        assert (corrections / "images" / "fix1.jpg").is_file()
+
+        outside = {**body, "marks": [{**stack, "x": 9999}]}
+        assert client.post("/corrections/rear", json=outside).status_code == 400
+        assert client.post("/corrections/rear", json={**body, "session_id": "none"}).status_code == 404
+        assert client.post("/corrections/rear", json={**body, "session_id": "../x"}).status_code == 422

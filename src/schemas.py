@@ -44,10 +44,13 @@ class RearLogRecord(BaseModel):
 
     log_id: int
     center_xy: tuple[float, float]
-    diameter_px: float
+    location: Literal["stack", "floor"] = "stack"
+    # Size fields are None for floor logs: only a fragment of the log is detected there.
+    diameter_px: Optional[float] = None
     diameter_cm: Optional[float] = None
-    size_flag: SizeFlag
-    confidence: float = 0.0
+    size_flag: Optional[SizeFlag] = None
+    # Set only for detections made by the model; shape-finding has no real confidence.
+    confidence: Optional[float] = None
 
 
 class RearAuditReport(BaseModel):

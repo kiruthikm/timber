@@ -11,7 +11,8 @@ Computer vision prototype and FastAPI service for automated timber truck loading
 - **Rear-View Stack & Floor-Pole Audit (`src/rear_audit.py`)**
   - Loads phone photos upright via EXIF orientation (`load_image_bgr`).
   - Combines primary `TimberDetector.segment_rear_logs` detections with a localized truck-bed HoughCircles + CLAHE dark-log recovery + circular contour fallback, wall/overlap outlier suppression, and oblique truck-floor pole detection (`floor_poles_count`).
-  - Flags thin cross-sections relative to the batch median (`thin_diameter_ratio`) and exposes stack-only mask/polygon exports (`extract_log_masks`, `export_yolo_seg_labels`) for dataset prelabeling.
+  - Floor logs are included in the total but are not sized or flagged; `confidence` is reported only for model detections.
+  - Flags thin stack cross-sections relative to the stack median (`thin_diameter_ratio`) and exposes stack-only mask/polygon exports (`extract_log_masks`, `export_yolo_seg_labels`) for dataset prelabeling.
 - **Yard Log Tag & Painted-ID Reader (`src/tag_reader.py`)**
   - Detects bright yellow circular `SUN` tags (`HSV` thresholding + contour/circularity filtering + local `cv2.HoughCircles` refinement), segments parent log end-face bounding boxes, extracts nearby white painted-ID crops, and supports optional lazy OCR (`rapidocr_onnxruntime` or `pytesseract` if installed).
 - **Unified Detector & FastAPI Deployment (`src/detector.py`, `src/api.py`)**
@@ -102,6 +103,17 @@ uvicorn src.api:app --host 0.0.0.0 --port 8000
 ```
 
 Interactive OpenAPI docs are available at `http://127.0.0.1:8000/docs`.
+
+### Demo Page
+
+Open `http://127.0.0.1:8000/` to upload a rear stack photo, a yard tag photo, or a loading video, or to watch a live RTSP/HTTP camera with annotated frames and a running count.
+
+- Run `uvicorn src.api:app --host 127.0.0.1 --port 8000`. There is no login, so do not expose it to a network.
+- Model weights download on first use. Run each tab once while online before an offline demo.
+- One video or live analysis runs at a time. A live view analyzes the newest frame (up to `video.target_fps`) and does not reconnect if the camera drops.
+- Counts are drafts. Rear results say when every mark came from circle-finding and none from the model.
+- Correct a rear result on the photo: click a mark to remove it, click or drag to add one, then **Save checked count**. The record goes to `data/outputs/corrections/<session>.json`.
+- When every kept log has an outline, a YOLO-seg image and label (class `2: rear_log_end`) are also saved under `data/outputs/corrections/images/` and `labels/`. Floor logs start as dots with no outline: remove each and drag a circle over its end. `prepare_dataset.py` does not read these yet.
 
 ### 2. Docker (CPU)
 
@@ -209,6 +221,13 @@ Static artifacts (annotated snapshots, annotated videos, JSON reports) are mount
 | `POST` | `/analyze/video` | Multipart `file` (+ optional query `session_id`) | Runs `VideoLoadingPipeline` and returns `TruckSessionReport` fields with `/outputs/...` URLs + `output_urls` |
 | `POST` | `/analyze/rear-image` | Multipart `file` (+ optional query `session_id`) | Runs `RearAuditPipeline` and returns `RearAuditReport` fields with `/outputs/...` URLs + `output_urls` |
 | `POST` | `/analyze/stream` | JSON `{"rtsp_url", "max_seconds", "roi_profile", "session_id"}` | Validates `rtsp://`/`rtsps://`/`http://`/`https://`, runs `VideoLoadingPipeline`, and returns `/outputs/...` URLs + `output_urls` |
+| `GET` | `/` | — | Demo page |
+| `POST` | `/corrections/rear` | JSON `{"session_id", "marks", "removed_log_ids"}` | Saves a hand-checked rear count and, when complete, training labels |
+| `POST` | `/analyze/tags` | Multipart `file` | Runs `TagReaderPipeline` and returns tags with `/outputs/...` crop URLs |
+| `POST` | `/live/stream` | JSON as `/analyze/stream` (`max_seconds` optional) | Starts a background live analysis; `409` if one is running |
+| `POST` | `/live/video` | Multipart `file` (+ optional query `roi_profile`) | Starts a background analysis of an uploaded clip |
+| `GET` | `/live`, `/live/frame.jpg` | — | Progress, final report, and latest annotated frame |
+| `POST` | `/live/stop` | — | Stops the running analysis and writes its report |
 
 Example stream request:
 
@@ -233,9 +252,9 @@ Observed results on the current local CPU (`torch` CPU, `mode=zero_shot`, `conf_
 
 - **Automated Tests**: `42` tests passing across `tests/` (`pytest -v`).
 - **Rear-View Stack + Floor-Pole Audit** (`RearAuditPipeline` with CLAHE dark-log recovery & oblique floor-pole pass):
-  - `20261212_133119.jpg`: `51` total (`46` stack, `5` floor poles), `226.31 px` median diameter, `5` thin (`10.38s`)
-  - `20261212_133120.jpg`: `51` total (`47` stack, `4` floor poles), `235.88 px` median diameter, `6` thin (`0.97s`)
-  - `20261212_133121.jpg`: `51` total (`46` stack, `5` floor poles), `246.39 px` median diameter, `10` thin (`0.90s`)
+  - `20261212_133119.jpg`: `51` total (`46` stack, `5` floor marks), `239.70 px` stack median, `0` thin
+  - `20261212_133120.jpg`: `51` total (`47` stack, `4` floor marks), `236.83 px` stack median, `2` thin
+  - `20261212_133121.jpg`: `51` total (`46` stack, `5` floor marks), `247.19 px` stack median, `5` thin
 - **Yard Tag Reader** (`scripts/run_tag_reader.py` on `20261212_133406.jpg`): `10` yellow circular tags detected (`hough_refined_count=10`, `painted_id_crops_count=10`).
 - **Video Loading Evaluation** (`1,188` sampled frames across all `6` raw `.mp4` clips, `counting_mode=hybrid`):
   - Grapple ROI tracking and state transitions (`1`–`9` `CLEAR` events per clip) with handheld pan guarding (`1`–`26` `pan_paused_frames` on moving handheld clips; `0` on steady `20261212_132318.mp4`).

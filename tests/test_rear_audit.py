@@ -309,7 +309,11 @@ def test_rear_audit_clahe_dark_log_and_floor_pole_detection(tmp_path: Path) -> N
     assert report.metadata["stack_logs_count"] >= 5
     assert report.total_count == report.metadata["stack_logs_count"] + 2
     assert report.metadata["detection_method"]["floor_pole"] == 2
-    assert report.thin_count >= 2
+    floor = [log for log in report.logs if log.location == "floor"]
+    assert len(floor) == 2
+    assert all(log.size_flag is None and log.diameter_px is None for log in floor)
+    assert all(log.confidence is None for log in report.logs)
+    assert report.thin_count == 0
 
     stack_masks = pipeline.extract_log_masks(img, class_id=2)
     assert len(stack_masks) == report.metadata["stack_logs_count"]
