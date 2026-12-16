@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from src.detector import DetectionOutput
+from src.detector import DetectionOutput, TimberDetector
 from src.rear_audit import (
     RearAuditPipeline,
     _LogCandidate,
@@ -355,3 +355,21 @@ def test_audit_image_reports_no_logs_when_marks_are_not_a_stack(tmp_path: Path, 
     assert forced.metadata["stack_rejected"] is False
     assert forced.metadata["looks_like_stack"] is False
     assert forced.total_count == 8
+
+
+@pytest.mark.parametrize(
+    ("names", "shape_finding"),
+    [({0: "timber", 1: "grapple"}, True), ({0: "timber", 1: "rear_log_end"}, False)],
+)
+def test_custom_video_model_does_not_switch_off_rear_shape_finding(
+    names: dict[int, str], shape_finding: bool
+) -> None:
+    """Only a custom model that knows rear log ends replaces shape-finding on rear photos."""
+    cfg = AppConfig()
+    cfg.model.mode = "custom"
+    detector = TimberDetector.__new__(TimberDetector)  # skip loading weights
+    detector.config = cfg
+    detector.detector_model = MagicMock(names=names)
+    pipeline = RearAuditPipeline(config=cfg, detector=detector, enable_hybrid_fallback=True)
+
+    assert pipeline._should_run_fallback(0) is shape_finding

@@ -951,6 +951,7 @@ class VideoLoadingPipeline:
         last_timber_cache: Optional[_SampledFrameCache] = None
         last_unoccluded_timber_cache: Optional[_SampledFrameCache] = None
         peak_held_candidate: Optional[_HeldTimberCache] = None
+        empty_grapple_samples = 0  # samples in a row with the grapple seen holding nothing
 
         frame_idx = 0
         frame_h = 0
@@ -1087,6 +1088,8 @@ class VideoLoadingPipeline:
                                 height=frame_h,
                                 width=frame_w,
                             )
+                            seen_empty = len(grapple_out) > 0 and len(held_timbers) == 0
+                            empty_grapple_samples = empty_grapple_samples + 1 if seen_empty else 0
                             if len(held_timbers) > 0:
                                 score = (len(held_timbers), float(held_timbers.confidences.sum()))
                                 if peak_held_candidate is None or score > peak_held_candidate.score:
@@ -1261,6 +1264,31 @@ class VideoLoadingPipeline:
                 fallback_reason = "no_frames_decoded"
             else:
                 fallback_reason = "no_clear_event_and_no_roi_timbers"
+        elif (
+            state == LoadingState.LOADING
+            and counting_mode in ("grapple_drop", "hybrid")
+            and empty_grapple_samples >= 2  # one missed log must not count as released
+            and peak_held_candidate is not None
+            and roi_polygon is not None
+        ):
+            # The video ended after the grapple put its logs down but before it moved away.
+            fallback_used = True
+            fallback_reason = "video_ended_after_grapple_let_go"
+            snap_file = snapshots_dir / f"{sess_id}_clear_fallback.jpg"
+            grapple_drop_logged += self._record_grapple_drop_snapshot(
+                fallback_frame_bgr=peak_held_candidate.frame_bgr,
+                fallback_grapple_out=peak_held_candidate.grapple_out,
+                peak_held_candidate=peak_held_candidate,
+                roi_polygon=roi_polygon,
+                timestamp_sec=peak_held_candidate.timestamp_sec,
+                snap_file=snap_file,
+                session_id=sess_id,
+                state_label=f"{state.value} (END OF VIDEO)",
+                event_label="END OF VIDEO (GRAPPLE DROP)",
+                logs=logs,
+                snapshot_paths=snapshot_paths,
+            )
+            event_count_sources.append("grapple_drop")
 
         lengths = [float(rec.length_m) for rec in logs]
         diameters = [float(rec.diameter_cm) for rec in logs]

@@ -115,7 +115,7 @@ Open `http://127.0.0.1:8000/` to upload a rear stack photo, a yard tag photo, or
 
 - Run `uvicorn src.api:app --host 127.0.0.1 --port 8000`. There is no login, so do not expose it to a network.
 - Model weights download on first use. Run each tab once while online before an offline demo.
-- A rear photo whose marks vary widely in size and overlap is treated as not a log stack: no count is shown, with a button to count it anyway (`force=true` on the API). This is a rule of thumb from one truck and does not catch every non-stack photo.
+- A rear photo whose marks vary widely in size and overlap is treated as not a log stack: no count is shown, with a button to count it anyway (`force=true` on the API), and any yard tags in it are read and drawn on the annotated image and report instead. This is a rule of thumb from one truck and does not catch every non-stack photo.
 - If the model cannot load for lack of memory, the rear count continues with circle-finding and says so.
 - One video or live analysis runs at a time. A live view analyzes the newest frame (up to `video.target_fps`) and does not reconnect if the camera drops.
 - Counts are drafts. Rear results say when every mark came from circle-finding and none from the model.
@@ -198,6 +198,37 @@ python scripts/train_yolo_seg.py \
 
 Additional flags: `--project`, `--name`, `--patience`, `--workers`. Once trained, set `model.mode: custom` in `config/settings.yaml`.
 
+### Training the Video Counter (logs in the grapple)
+
+The zero-shot model finds no logs in the yard clips, so video counts stay `0` until a model is trained. `data/video_dataset/` (local, not in git) holds 87 frames from the six clips: class `timber` marks only the logs held by the grapple, `grapple` is a box around the grapple. Bed and yard logs are deliberately left unmarked.
+
+1. Check the draft labels (changes are saved as you move between pictures):
+
+   ```bash
+   python scripts/review_labels.py data/video_dataset
+   ```
+
+2. Zip the `data/video_dataset` folder and train on a machine with a GPU, for example Google Colab. Do not train on an 8 GB computer without a GPU.
+
+   ```bash
+   pip install ultralytics
+   unzip video_dataset.zip
+   yolo segment train model=yolo11s-seg.pt data=video_dataset/data.yaml imgsz=960 epochs=100 batch=8 patience=20
+   ```
+
+3. Copy the resulting `runs/segment/train*/weights/best.pt` to `models/best.pt`, then set these in `config/settings.yaml`:
+
+   ```yaml
+   model:
+     mode: custom
+   video:
+     counting_mode: grapple_drop
+   ```
+
+A load is counted when the grapple leaves the truck-bed ROI, or at the end of the video if the grapple was last seen empty. If a video has no completed load at all, the biggest load seen in the grapple is counted as a fallback, even if it was still in the air, and the report marks `fallback_used`. A model without a `rear_log_end` class leaves rear-photo counting on shape-finding, as before.
+
+This is a small dataset from one site and one day, so expect to add footage and retrain. Test the trained model on clips it has not seen before relying on its counts.
+
 ### Yard Log Tag & Painted-ID Reader
 
 Detect yellow circular `SUN` tags, parent log end-face regions, and painted white-ID crops:
@@ -257,7 +288,7 @@ All runtime parameters live in [`config/settings.yaml`](config/settings.yaml) an
 
 Observed results on the current local CPU (`torch` CPU, `mode=zero_shot`, `conf_threshold=0.20`) evaluation (`data/outputs/eval/reports/eval_summary.md`) and test suite:
 
-- **Automated Tests**: `50` tests passing across `tests/` (`pytest -v`).
+- **Automated Tests**: `55` tests passing across `tests/` (`pytest -v`).
 - **Rear-View Stack + Floor-Pole Audit** (`RearAuditPipeline` with CLAHE dark-log recovery & oblique floor-pole pass):
   - `20261212_133119.jpg`: `51` total (`46` stack, `5` floor marks), `239.70 px` stack median, `0` thin
   - `20261212_133120.jpg`: `51` total (`47` stack, `4` floor marks), `236.83 px` stack median, `2` thin

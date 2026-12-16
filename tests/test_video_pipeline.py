@@ -457,3 +457,36 @@ def test_video_pipeline_oversized_grapple_below_roi_and_pan_guard(tmp_path: Path
 
 
 
+
+
+@pytest.mark.parametrize(("still_holding", "expected"), [(False, 3), (True, 2)])
+def test_video_pipeline_counts_last_load_only_once_the_grapple_lets_go(
+    tmp_path: Path, still_holding: bool, expected: int
+) -> None:
+    """A load placed just before the video ends counts; one still in the grapple does not."""
+    w, h = 320, 240
+    grapple_in = ("grapple", (90, 75, 170, 145), 0.9)
+    grapple_out = ("grapple", (100, 5, 180, 30), 0.9)
+    held_1 = ("timber", (40, 80, 180, 105), 0.85)
+    held_2 = ("timber", (40, 110, 180, 135), 0.82)
+    script = [
+        _make_rect_detection(h, w, [grapple_in, held_1, held_2]),
+        _make_rect_detection(h, w, [grapple_out]),
+        _make_rect_detection(h, w, [grapple_out]),
+        _make_rect_detection(h, w, [grapple_in, held_1]),
+        _make_rect_detection(h, w, [grapple_in]),
+        # One empty sample could be a missed detection; still_holding shows the log again.
+        _make_rect_detection(h, w, [grapple_in, held_1] if still_holding else [grapple_in]),
+    ]
+    video = tmp_path / "ends_on_truck.mp4"
+    _write_synthetic_video(video, num_frames=len(script), width=w, height=h)
+
+    cfg = AppConfig()
+    cfg.video.counting_mode = "grapple_drop"
+    cfg.video.target_fps = 4.0
+    cfg.video.clear_hold_seconds = 0.5
+    cfg.video.min_timber_area_px = 400
+    pipeline = VideoLoadingPipeline(config=cfg, detector=_ScriptedVideoDetector(script))  # type: ignore[arg-type]
+    report = pipeline.process_video(video, output_dir=tmp_path / "out")
+
+    assert report.total_count == expected

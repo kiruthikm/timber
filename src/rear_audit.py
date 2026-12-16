@@ -817,9 +817,20 @@ class RearAuditPipeline:
             filtered.append(cand)
         return filtered
 
+    def _custom_rear_model(self) -> bool:
+        """True when a custom model counts rear logs itself, so shape-finding stays off.
+
+        A custom model trained only for video (timber and grapple) does not count
+        them, and rear photos keep using shape-finding.
+        """
+        if self.config.model.mode != "custom":
+            return False
+        check = getattr(self.detector, "can_segment_rear_logs", None)
+        return True if check is None else bool(check())
+
     def _should_run_fallback(self, primary_count: int) -> bool:
         """Determine whether geometric fallback augmentation should run."""
-        if not self.enable_hybrid_fallback or self.config.model.mode == "custom":
+        if not self.enable_hybrid_fallback or self._custom_rear_model():
             return False
         return primary_count < self.min_primary_detections
 
@@ -915,7 +926,7 @@ class RearAuditPipeline:
             f"C={method_counts['contour']} Pole={method_counts['floor_pole']}"
         )
         if stack_rejected:
-            banner_text = f"Rear Audit [{session_id}] | No log stack found in this photo"
+            banner_text = f"Rear Audit [{session_id}] | No truck log stack found in this photo"
         banner_scale = min(0.85 * scale, (width - 24) / max(1.0, len(banner_text) * 11.5))
         banner_scale = max(0.38, banner_scale)
         banner_thickness = max(1, int(round(1.8 * scale)))
@@ -966,7 +977,7 @@ class RearAuditPipeline:
             detections = self.detector.segment_rear_logs(image_bgr)
         except Exception as exc:
             # Shape-finding can still give a draft count. A custom model has no such backup.
-            can_fall_back = self.enable_hybrid_fallback and self.config.model.mode != "custom"
+            can_fall_back = self.enable_hybrid_fallback and not self._custom_rear_model()
             if not (can_fall_back and is_out_of_memory(exc)):
                 raise
             logger.warning("Model skipped, not enough memory: %s", exc)

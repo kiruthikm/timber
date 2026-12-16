@@ -224,6 +224,7 @@ onSubmit("rear-form", () => countRear(false));
 $("rear-file").addEventListener("change", () => $("rear-result").replaceChildren());
 
 // No count is shown for a photo that does not look like a stack, unless the user insists.
+// Such a photo is often a yard shot, so the server also sends any yard tags it finds.
 function showNoStack(data) {
   const again = el("button", {type: "button"}, "This is a log stack, count it anyway");
   again.addEventListener("click", async () => {
@@ -233,11 +234,14 @@ function showNoStack(data) {
     try { await countRear(true); }
     catch (error) { showError($("rear-form"), error.message); }
   });
+  const found = data.yard_tags;
   $("rear-result").replaceChildren(
-    warn("No log stack found in this photo, so there is no count. Upload a photo of the loaded truck "
-      + "from behind, with the cut ends facing the camera."),
+    warn("No truck log stack found in this photo, so there is no rear count. To count a load, upload a "
+      + "photo of the truck from behind, with the cut ends facing the camera."),
     el("p", {}, again),
-    picture(data.source_image_url, "Uploaded photo"));
+    ...(found ? [el("p", {}, "This photo has yard tags. Only tagged logs are counted here, and each number "
+      + "needs checking against its picture."), ...tagNodes(found)]
+      : [picture(data.source_image_url, "Uploaded photo")]));
 }
 
 function svgEl(tag, attrs = {}, ...children) {
@@ -388,9 +392,7 @@ function rearEditor(data, extraStats) {
     svg);
 }
 
-onSubmit("tags-form", async () => {
-  $("tags-result").replaceChildren();
-  const data = await api("/analyze/tags", {method: "POST", body: fileBody("tags-file")});
+function tagNodes(data) {
   const cards = data.tags.map((tag) => {
     const card = el("div", {class: "card"}, el("b", {}, `Tag #${tag.tag_id}`));
     const text = [tag.tag_ocr_text, tag.painted_id_ocr_text].filter(Boolean).join(" · ");
@@ -400,7 +402,7 @@ onSubmit("tags-form", async () => {
       .map((src) => el("img", {src, alt: `Tag ${tag.tag_id} crop`}))));
     return card;
   });
-  const nodes = [warn("Check each number against its picture before using it.")];
+  const nodes = [];
   if (data.metadata.ocr_backend === "none") {
     nodes.push(warn("Text reading is not installed, so IDs are shown as picture crops only."));
   }
@@ -408,7 +410,14 @@ onSubmit("tags-form", async () => {
     el("div", {class: "stats"}, stat(data.tagged_log_count, "tags found")),
     picture(data.annotated_image_path, "Annotated yard photo"),
     el("div", {class: "grid"}, ...cards));
-  $("tags-result").replaceChildren(...nodes);
+  return nodes;
+}
+
+onSubmit("tags-form", async () => {
+  $("tags-result").replaceChildren();
+  const data = await api("/analyze/tags", {method: "POST", body: fileBody("tags-file")});
+  $("tags-result").replaceChildren(warn("Check each number against its picture before using it."),
+    ...tagNodes(data));
 });
 
 let hasSession = false;

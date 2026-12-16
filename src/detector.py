@@ -406,6 +406,14 @@ class TimberDetector:
 
         return "timber"
 
+    def can_segment_rear_logs(self) -> bool:
+        """False for a custom model that was not trained on rear log ends."""
+        if self.config.model.mode != "custom":
+            return True
+        names = getattr(self.detector_model, "names", None) or {}
+        labels = names.values() if isinstance(names, dict) else names
+        return any(self._map_custom_class_to_role(str(n)) == "rear_log_end" for n in labels)
+
     def _predict_detector(self, frame_bgr: np.ndarray, conf: float) -> Any:
         kwargs: dict[str, Any] = {
             "source": frame_bgr,

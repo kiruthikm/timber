@@ -441,3 +441,26 @@ def test_low_memory_falls_back_for_rear_and_explains_elsewhere(tmp_path: Path) -
         )
         assert video.status_code in (422, 503)
         assert "memory" in video.json()["detail"].lower()
+
+
+def test_rejected_rear_photo_with_yard_tags_is_not_left_blank(tmp_path: Path, monkeypatch) -> None:
+    """A yard shot on the rear endpoint comes back with its tags on the image and report."""
+    monkeypatch.setattr("src.rear_audit._looks_like_log_stack", lambda candidates: False)
+
+    class _NothingDetector(_StubApiDetector):
+        def segment_rear_logs(self, image_bgr, conf=None):
+            return DetectionOutput.empty(*image_bgr.shape[:2])
+
+    photo = np.full((600, 900, 3), 190, dtype=np.uint8)
+    cv2.circle(photo, (240, 300), 115, (52, 62, 74), -1)  # dark wood end-face
+    cv2.circle(photo, (215, 290), 26, (0, 215, 250), -1)  # yellow tag
+    jpg = cv2.imencode(".jpg", photo)[1].tobytes()
+    app = create_app(config=_build_test_config(tmp_path), detector=_NothingDetector())  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        data = client.post("/analyze/rear-image", files={"file": ("y.jpg", io.BytesIO(jpg), "image/jpeg")}).json()
+        assert data["metadata"]["stack_rejected"] is True
+        assert data["yard_tags"]["tagged_log_count"] == 1
+        assert client.get(data["report_path"]).json()["metadata"]["tagged_log_count"] == 1
+        annotated = client.get(data["annotated_image_path"]).content
+        assert annotated == client.get(data["yard_tags"]["annotated_image_path"]).content

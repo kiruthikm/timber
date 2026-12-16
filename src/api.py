@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
 import os
 from pathlib import Path
 import re
@@ -32,6 +33,8 @@ from src.rear_audit import RearAuditPipeline, load_image_bgr
 from src.schemas import AppConfig, RearAuditReport, TruckSessionReport, load_settings
 from src.tag_reader import TagReaderPipeline, TagReadReport
 from src.video_pipeline import VideoLoadingPipeline, redact_url
+
+logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "settings.yaml"
@@ -228,6 +231,31 @@ def _serialize_tag_report(
     return payload
 
 
+def _add_yard_tags(
+    cfg: AppConfig,
+    upload_path: Path,
+    outputs_dir: Path,
+    report: RearAuditReport,
+) -> Optional[dict[str, Any]]:
+    """Show yard tags for a rejected rear photo, which is often a yard shot.
+
+    When tags are found, the rear annotated image and report carry them too, so
+    neither is left without any marks. Returns the tag report, or ``None``.
+    """
+    try:
+        tags = TagReaderPipeline(config=cfg).process_image(upload_path, outputs_dir, report.session_id)
+        if not tags.tagged_log_count:
+            return None
+        shutil.copyfile(tags.annotated_image_path, report.annotated_image_path)
+        report.metadata["tagged_log_count"] = tags.tagged_log_count
+        report.metadata["tag_numbers"] = [tag.tag_ocr_text for tag in tags.tags]
+        Path(report.report_path).write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        return _serialize_tag_report(tags, outputs_dir, report.source_file)
+    except Exception:  # the rear result is still worth returning without tags
+        logger.warning("Could not check the rear photo for yard tags", exc_info=True)
+        return None
+
+
 def create_app(
     config: Optional[AppConfig] = None,
     detector: Optional[TimberDetector] = None,
@@ -360,8 +388,15 @@ def create_app(
                     status_code=507, detail="Could not save the photo. Check free disk space."
                 )
 
+            yard_tags = None
+            if report.metadata.get("stack_rejected"):
+                yard_tags = await run_in_threadpool(
+                    _add_yard_tags, cfg, upload_path, outputs_root, report
+                )
+
         payload = _serialize_rear_report(report, outputs_root, safe_name)
         payload["source_image_url"] = _to_output_url(str(source_path), outputs_root)
+        payload["yard_tags"] = yard_tags
         return payload
 
     @fastapi_app.post("/corrections/rear")
