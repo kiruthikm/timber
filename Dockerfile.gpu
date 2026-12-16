@@ -1,0 +1,39 @@
+# GPU-enabled image for CUDA PyTorch + YOLOv8-World + MobileSAM / YOLOv11s-seg
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.11 \
+    python3.11-venv \
+    python3.11-dev \
+    libgl1 \
+    libglib2.0-0 \
+    ffmpeg \
+    git \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3.11 -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+RUN pip install --upgrade pip && \
+    pip install --index-url https://download.pytorch.org/whl/cu124 torch torchvision
+
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+
+COPY config/ ./config/
+COPY src/ ./src/
+COPY scripts/ ./scripts/
+
+RUN mkdir -p data/raw data/keyframes data/outputs/snapshots data/outputs/reports models
+
+EXPOSE 8000
+
+CMD ["uvicorn", "src.api:app", "--host", "0.0.0.0", "--port", "8000"]

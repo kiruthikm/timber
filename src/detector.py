@@ -1,0 +1,551 @@
+"""Object detection and instance segmentation wrapper for timber loading CV."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import logging
+from pathlib import Path
+import threading
+from typing import Any, Optional
+
+import cv2
+import numpy as np
+import supervision as sv
+import torch
+
+try:
+    from src.schemas import AppConfig
+except ImportError:  # pragma: no cover - supports running with src/ on sys.path
+    from schemas import AppConfig
+
+logger = logging.getLogger(__name__)
+
+VALID_ROLES = ("timber", "grapple", "rear_log_end")
+
+_ROLE_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "grapple": ("grapple", "claw", "bucket", "arm", "jcb", "excavator", "crane"),
+    "rear_log_end": ("rear", "end", "cross section", "cross_section", "stump", "circular"),
+    "timber": ("timber", "log", "trunk", "wood", "pole"),
+}
+
+
+@dataclass
+class DetectionOutput:
+    """Container for instance masks, boxes, scores, and canonical roles."""
+
+    masks: np.ndarray  # shape (N, H, W), dtype bool
+    boxes_xyxy: np.ndarray  # shape (N, 4), dtype float32
+    confidences: np.ndarray  # shape (N,), dtype float32
+    class_ids: np.ndarray  # shape (N,), dtype int
+    class_names: list[str]
+    roles: list[str]  # each in {"timber", "grapple", "rear_log_end"}
+
+    def __len__(self) -> int:
+        return int(self.boxes_xyxy.shape[0])
+
+    @classmethod
+    def empty(cls, height: int, width: int) -> DetectionOutput:
+        """Create an empty DetectionOutput matching image dimensions."""
+        h = max(0, int(height))
+        w = max(0, int(width))
+        return cls(
+            masks=np.zeros((0, h, w), dtype=bool),
+            boxes_xyxy=np.zeros((0, 4), dtype=np.float32),
+            confidences=np.zeros((0,), dtype=np.float32),
+            class_ids=np.zeros((0,), dtype=int),
+            class_names=[],
+            roles=[],
+        )
+
+    def filter_by_role(self, role: str) -> DetectionOutput:
+        """Return a new DetectionOutput containing only detections for `role`."""
+        h, w = self.masks.shape[1:] if self.masks.ndim == 3 else (0, 0)
+        indices = [idx for idx, item_role in enumerate(self.roles) if item_role == role]
+        if not indices:
+            return DetectionOutput.empty(h, w)
+
+        idx_arr = np.asarray(indices, dtype=int)
+        return DetectionOutput(
+            masks=self.masks[idx_arr].astype(bool, copy=False),
+            boxes_xyxy=self.boxes_xyxy[idx_arr].astype(np.float32, copy=False),
+            confidences=self.confidences[idx_arr].astype(np.float32, copy=False),
+            class_ids=self.class_ids[idx_arr].astype(int, copy=False),
+            class_names=[self.class_names[i] for i in indices],
+            roles=[self.roles[i] for i in indices],
+        )
+
+    def to_supervision(self) -> sv.Detections:
+        """Convert detections to supervision.Detections with metadata fields."""
+        if len(self) == 0:
+            return sv.Detections(
+                xyxy=np.empty((0, 4), dtype=np.float32),
+                mask=None,
+                confidence=np.empty((0,), dtype=np.float32),
+                class_id=np.empty((0,), dtype=int),
+                data={
+                    "class_name": np.empty((0,), dtype=object),
+                    "role": np.empty((0,), dtype=object),
+                },
+            )
+
+        return sv.Detections(
+            xyxy=np.asarray(self.boxes_xyxy, dtype=np.float32),
+            mask=np.asarray(self.masks, dtype=bool),
+            confidence=np.asarray(self.confidences, dtype=np.float32),
+            class_id=np.asarray(self.class_ids, dtype=int),
+            data={
+                "class_name": np.asarray(self.class_names, dtype=object),
+                "role": np.asarray(self.roles, dtype=object),
+            },
+        )
+
+
+def _resolve_weights_path(weights: str) -> str:
+    """Resolve local weight path (direct or under models/) or return identifier for hub download."""
+    candidate = Path(weights)
+    if candidate.exists():
+        return str(candidate)
+    models_candidate = Path("models") / weights
+    if models_candidate.exists():
+        return str(models_candidate)
+    return weights
+
+
+def _clip_boxes_xyxy(boxes_xyxy: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Clip (N, 4) xyxy boxes to valid pixel coordinates within frame dimensions."""
+    clipped = np.asarray(boxes_xyxy, dtype=np.float32).copy()
+    if clipped.size == 0:
+        return clipped.reshape((0, 4))
+    clipped[:, [0, 2]] = np.clip(clipped[:, [0, 2]], 0.0, float(width))
+    clipped[:, [1, 3]] = np.clip(clipped[:, [1, 3]], 0.0, float(height))
+    return clipped
+
+
+def _single_box_mask(box_xyxy: np.ndarray, height: int, width: int) -> np.ndarray:
+    """Create a single (H, W) boolean rectangular mask from one xyxy box."""
+    mask = np.zeros((height, width), dtype=bool)
+    x1, y1, x2, y2 = [int(round(v)) for v in box_xyxy[:4]]
+    x1 = max(0, min(width, x1))
+    x2 = max(0, min(width, x2))
+    y1 = max(0, min(height, y1))
+    y2 = max(0, min(height, y2))
+    if x2 > x1 and y2 > y1:
+        mask[y1:y2, x1:x2] = True
+    return mask
+
+
+def _boxes_to_rectangular_masks(boxes_xyxy: np.ndarray, height: int, width: int) -> np.ndarray:
+    """Convert (N, 4) xyxy boxes into fallback rectangular boolean masks of shape (N, H, W)."""
+    n = len(boxes_xyxy)
+    if n == 0:
+        return np.zeros((0, height, width), dtype=bool)
+    masks = np.zeros((n, height, width), dtype=bool)
+    for idx, box in enumerate(boxes_xyxy):
+        masks[idx] = _single_box_mask(box, height, width)
+    return masks
+
+
+def _resize_mask_if_needed(mask: np.ndarray, height: int, width: int) -> np.ndarray:
+    """Resize a 2D mask to (height, width) boolean if its spatial shape differs."""
+    if mask.shape == (height, width):
+        return mask > 0.5
+    resized = cv2.resize(
+        mask.astype(np.float32, copy=False),
+        (width, height),
+        interpolation=cv2.INTER_NEAREST,
+    )
+    return resized > 0.5
+
+
+def _box_iou_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
+    """Compute pairwise IoU matrix between (N, 4) and (M, 4) xyxy boxes."""
+    if len(boxes_a) == 0 or len(boxes_b) == 0:
+        return np.zeros((len(boxes_a), len(boxes_b)), dtype=np.float32)
+
+    ax1, ay1, ax2, ay2 = np.split(boxes_a, 4, axis=1)
+    bx1, by1, bx2, by2 = np.split(boxes_b, 4, axis=1)
+
+    inter_x1 = np.maximum(ax1, bx1.T)
+    inter_y1 = np.maximum(ay1, by1.T)
+    inter_x2 = np.minimum(ax2, bx2.T)
+    inter_y2 = np.minimum(ay2, by2.T)
+
+    inter_w = np.maximum(0.0, inter_x2 - inter_x1)
+    inter_h = np.maximum(0.0, inter_y2 - inter_y1)
+    inter_area = inter_w * inter_h
+
+    area_a = np.maximum(0.0, ax2 - ax1) * np.maximum(0.0, ay2 - ay1)
+    area_b = np.maximum(0.0, bx2 - bx1) * np.maximum(0.0, by2 - by1)
+    union = area_a + area_b.T - inter_area
+    return np.where(union > 0.0, inter_area / union, 0.0).astype(np.float32)
+
+
+def _masks_to_boxes(masks: np.ndarray) -> np.ndarray:
+    """Compute tight xyxy bounding boxes for (M, H, W) boolean masks."""
+    boxes = np.zeros((len(masks), 4), dtype=np.float32)
+    for idx, mask in enumerate(masks):
+        ys, xs = np.where(mask)
+        if xs.size > 0 and ys.size > 0:
+            boxes[idx] = [float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)]
+    return boxes
+
+
+class TimberDetector:
+    """Unified zero-shot (YOLO-World + SAM) and custom (YOLO-seg) detector."""
+
+    def __init__(self, config: AppConfig) -> None:
+        self.config = config
+        device_pref = (config.hardware.device or "auto").strip().lower()
+        self.device = (
+            "cuda"
+            if torch.cuda.is_available() and device_pref in ("auto", "cuda")
+            else "cpu"
+        )
+        self.is_fp16 = bool(self.device == "cuda" and config.hardware.use_fp16)
+        self.mode = config.model.mode
+
+        if self.mode not in ("zero_shot", "custom"):
+            raise ValueError(
+                f"Unsupported model.mode '{self.mode}'; expected 'zero_shot' or 'custom'."
+            )
+
+        self._infer_lock = threading.Lock()
+        self._active_prompts: Optional[tuple[str, ...]] = None
+        self.detector_model: Any = None
+        self.sam_model: Any = None
+        self.sam_is_fastsam: bool = False
+
+        if self.mode == "custom":
+            self._init_custom_model()
+        else:
+            self._init_zero_shot_models()
+
+    def _init_custom_model(self) -> None:
+        from ultralytics import YOLO
+
+        weights_path = Path(self.config.model.custom_weights_path)
+        if not weights_path.exists():
+            raise FileNotFoundError(
+                f"Custom weights file not found: {weights_path}. "
+                "Place best.pt at the configured path or set model.mode='zero_shot'."
+            )
+        logger.info("Loading custom YOLO model from %s on %s", weights_path, self.device)
+        self.detector_model = YOLO(str(weights_path))
+
+    def _init_zero_shot_models(self) -> None:
+        from ultralytics import YOLO, YOLOWorld
+
+        yolo_weights = _resolve_weights_path(self.config.model.yolo_world_weights)
+        candidates: list[tuple[str, Any, str]] = [
+            ("YOLOWorld", YOLOWorld, yolo_weights),
+            ("YOLO", YOLO, yolo_weights),
+        ]
+        if Path(yolo_weights).name != "yolov8s-world.pt":
+            candidates.append(("YOLOWorld", YOLOWorld, "yolov8s-world.pt"))
+
+        last_exc: Optional[Exception] = None
+        for loader_name, loader_cls, weights in candidates:
+            try:
+                logger.info(
+                    "Loading zero-shot detector %s(%s) on %s",
+                    loader_name,
+                    weights,
+                    self.device,
+                )
+                self.detector_model = loader_cls(weights)
+                break
+            except Exception as exc:  # pragma: no cover - fallback path
+                last_exc = exc
+                logger.warning("Failed loading %s(%s): %s", loader_name, weights, exc)
+
+        if self.detector_model is None:
+            raise RuntimeError(
+                f"Could not load zero-shot detector '{yolo_weights}': {last_exc}"
+            ) from last_exc
+
+        self._init_sam_model()
+
+    def _init_sam_model(self) -> None:
+        from ultralytics import FastSAM, SAM
+
+        sam_weights = _resolve_weights_path(self.config.model.sam_weights)
+        try:
+            logger.info("Loading SAM segmentation model '%s' on %s", sam_weights, self.device)
+            self.sam_model = SAM(sam_weights)
+            self.sam_is_fastsam = False
+            return
+        except Exception as exc:  # pragma: no cover - fallback path
+            logger.warning(
+                "Failed loading SAM('%s'): %s. Trying FastSAM fallback.", sam_weights, exc
+            )
+
+        try:
+            self.sam_model = FastSAM(_resolve_weights_path("FastSAM-s.pt"))
+            self.sam_is_fastsam = True
+            logger.info("Loaded FastSAM-s.pt fallback on %s", self.device)
+        except Exception as exc:  # pragma: no cover - fallback path
+            logger.warning(
+                "Failed loading FastSAM fallback (%s); falling back to rectangular box masks.",
+                exc,
+            )
+            self.sam_model = None
+            self.sam_is_fastsam = False
+
+    def _build_prompt_mapping(self, target_roles: tuple[str, ...]) -> tuple[list[str], list[str]]:
+        """Collect unique text prompts and aligned canonical roles for `target_roles`."""
+        prompts: list[str] = []
+        prompt_roles: list[str] = []
+        seen: set[str] = set()
+
+        for role in target_roles:
+            role_prompts = self.config.model.classes.get(role, [])
+            if not role_prompts:
+                logger.warning("No prompts configured for role '%s'", role)
+                continue
+            for prompt in role_prompts:
+                normalized = prompt.strip()
+                if not normalized or normalized.lower() in seen:
+                    continue
+                seen.add(normalized.lower())
+                prompts.append(normalized)
+                prompt_roles.append(role)
+
+        return prompts, prompt_roles
+
+    def _map_custom_class_to_role(self, class_name: str) -> str:
+        """Map a custom model's class label to a canonical role."""
+        normalized = class_name.strip().lower()
+        if normalized in VALID_ROLES:
+            return normalized
+
+        for role, configured_prompts in self.config.model.classes.items():
+            if any(normalized == p.strip().lower() for p in configured_prompts):
+                return role
+
+        for role, keywords in _ROLE_KEYWORDS.items():
+            if any(kw in normalized for kw in keywords):
+                return role
+
+        return "timber"
+
+    def _predict_detector(self, frame_bgr: np.ndarray, conf: float) -> Any:
+        kwargs: dict[str, Any] = {
+            "source": frame_bgr,
+            "conf": conf,
+            "iou": float(self.config.model.iou_threshold),
+            "device": self.device,
+            "verbose": False,
+        }
+        if self.is_fp16:
+            kwargs["half"] = True
+        return self.detector_model.predict(**kwargs)
+
+    def _refine_boxes_with_sam(
+        self,
+        frame_bgr: np.ndarray,
+        boxes_xyxy: np.ndarray,
+    ) -> np.ndarray:
+        """Refine (N, 4) xyxy boxes into (N, H, W) boolean masks via SAM/FastSAM."""
+        height, width = frame_bgr.shape[:2]
+        n = len(boxes_xyxy)
+        if n == 0:
+            return np.zeros((0, height, width), dtype=bool)
+        if self.sam_model is None:
+            return _boxes_to_rectangular_masks(boxes_xyxy, height, width)
+
+        try:
+            kwargs: dict[str, Any] = {
+                "source": frame_bgr,
+                "bboxes": boxes_xyxy.tolist(),
+                "device": self.device,
+                "verbose": False,
+            }
+            if self.sam_is_fastsam:
+                kwargs["retina_masks"] = True
+            if self.is_fp16:
+                kwargs["half"] = True
+
+            try:
+                sam_results = self.sam_model.predict(**kwargs)
+            except Exception as half_exc:
+                if kwargs.pop("half", False):
+                    logger.debug("Retrying SAM without FP16 after: %s", half_exc)
+                    sam_results = self.sam_model.predict(**kwargs)
+                else:
+                    raise
+
+            if not sam_results or sam_results[0].masks is None or sam_results[0].masks.data is None:
+                logger.warning("SAM returned no masks; falling back to rectangular box masks.")
+                return _boxes_to_rectangular_masks(boxes_xyxy, height, width)
+
+            raw_masks = sam_results[0].masks.data.detach().cpu().numpy()
+            return self._align_sam_masks(raw_masks, boxes_xyxy, height, width)
+        except Exception as exc:
+            logger.warning("SAM refinement failed (%s); falling back to rectangular box masks.", exc)
+            return _boxes_to_rectangular_masks(boxes_xyxy, height, width)
+
+    def _align_sam_masks(
+        self,
+        raw_masks: np.ndarray,
+        boxes_xyxy: np.ndarray,
+        height: int,
+        width: int,
+    ) -> np.ndarray:
+        """Resize SAM/FastSAM masks to (N, H, W) bool, matching by order or box IoU."""
+        n = len(boxes_xyxy)
+        resized = np.stack(
+            [_resize_mask_if_needed(m, height, width) for m in raw_masks],
+            axis=0,
+        ) if len(raw_masks) > 0 else np.zeros((0, height, width), dtype=bool)
+
+        if len(resized) == n:
+            output = resized.copy()
+            for idx in range(n):
+                if not output[idx].any():
+                    output[idx] = _single_box_mask(boxes_xyxy[idx], height, width)
+            return output
+
+        if len(resized) == 0:
+            return _boxes_to_rectangular_masks(boxes_xyxy, height, width)
+
+        mask_boxes = _masks_to_boxes(resized)
+        ious = _box_iou_matrix(boxes_xyxy, mask_boxes)
+        output = np.zeros((n, height, width), dtype=bool)
+        for idx in range(n):
+            best_j = int(np.argmax(ious[idx]))
+            if ious[idx, best_j] > 0.1 and resized[best_j].any():
+                output[idx] = resized[best_j]
+            else:
+                output[idx] = _single_box_mask(boxes_xyxy[idx], height, width)
+        return output
+
+    def _extract_masks_from_result(
+        self,
+        frame_bgr: np.ndarray,
+        result: Any,
+        boxes_xyxy: np.ndarray,
+        keep_indices: list[int],
+    ) -> np.ndarray:
+        """Use native segmentation masks if present (custom YOLOv11-seg), else refine with SAM."""
+        height, width = frame_bgr.shape[:2]
+        if result.masks is not None and result.masks.data is not None:
+            raw_masks = result.masks.data.detach().cpu().numpy()
+            if len(raw_masks) > max(keep_indices, default=-1):
+                selected = raw_masks[np.asarray(keep_indices, dtype=int)]
+                output = np.zeros((len(boxes_xyxy), height, width), dtype=bool)
+                for idx, mask in enumerate(selected):
+                    resized = _resize_mask_if_needed(mask, height, width)
+                    output[idx] = (
+                        resized if resized.any() else _single_box_mask(boxes_xyxy[idx], height, width)
+                    )
+                return output
+
+        return self._refine_boxes_with_sam(frame_bgr, boxes_xyxy)
+
+    def detect_frame(
+        self,
+        frame_bgr: np.ndarray,
+        target_roles: tuple[str, ...] = ("timber", "grapple"),
+        conf: Optional[float] = None,
+    ) -> DetectionOutput:
+        """Detect objects for `target_roles` in a BGR frame and produce instance masks."""
+        if (
+            frame_bgr is None
+            or not isinstance(frame_bgr, np.ndarray)
+            or frame_bgr.size == 0
+            or frame_bgr.ndim not in (2, 3)
+        ):
+            raise ValueError("Invalid input frame: expected non-empty 2D/3D BGR numpy array.")
+        if frame_bgr.ndim == 2:
+            frame_bgr = cv2.cvtColor(frame_bgr, cv2.COLOR_GRAY2BGR)
+
+        height, width = frame_bgr.shape[:2]
+        if not target_roles:
+            return DetectionOutput.empty(height, width)
+
+        conf_thresh = float(self.config.model.conf_threshold if conf is None else conf)
+        target_role_set = set(target_roles)
+
+        with self._infer_lock:
+            if self.mode == "zero_shot":
+                prompts, prompt_roles = self._build_prompt_mapping(target_roles)
+                if not prompts:
+                    return DetectionOutput.empty(height, width)
+                prompt_tuple = tuple(prompts)
+                if prompt_tuple != self._active_prompts:
+                    self.detector_model.set_classes(prompts)
+                    self._active_prompts = prompt_tuple
+
+            results = self._predict_detector(frame_bgr, conf=conf_thresh)
+            if (
+                not results
+                or results[0].boxes is None
+                or results[0].boxes.xyxy is None
+                or len(results[0].boxes.xyxy) == 0
+            ):
+                return DetectionOutput.empty(height, width)
+
+            result = results[0]
+            boxes_all = result.boxes.xyxy.detach().cpu().numpy().astype(np.float32)
+            confs_all = result.boxes.conf.detach().cpu().numpy().astype(np.float32)
+            cls_ids_all = result.boxes.cls.detach().cpu().numpy().astype(int)
+
+            keep_indices: list[int] = []
+            class_names: list[str] = []
+            roles: list[str] = []
+
+            if self.mode == "zero_shot":
+                for idx, cls_id in enumerate(cls_ids_all):
+                    if 0 <= cls_id < len(prompts):
+                        keep_indices.append(idx)
+                        class_names.append(prompts[cls_id])
+                        roles.append(prompt_roles[cls_id])
+            else:
+                model_names = getattr(self.detector_model, "names", {}) or {}
+                for idx, cls_id in enumerate(cls_ids_all):
+                    raw_name = (
+                        model_names.get(int(cls_id), str(cls_id))
+                        if isinstance(model_names, dict)
+                        else (model_names[int(cls_id)] if 0 <= int(cls_id) < len(model_names) else str(cls_id))
+                    )
+                    role = self._map_custom_class_to_role(str(raw_name))
+                    if role in target_role_set:
+                        keep_indices.append(idx)
+                        class_names.append(str(raw_name))
+                        roles.append(role)
+
+            if not keep_indices:
+                return DetectionOutput.empty(height, width)
+
+            keep_arr = np.asarray(keep_indices, dtype=int)
+            boxes_kept = _clip_boxes_xyxy(boxes_all[keep_arr], width=width, height=height)
+            confs_kept = confs_all[keep_arr].astype(np.float32, copy=False)
+            cls_ids_kept = cls_ids_all[keep_arr].astype(int, copy=False)
+
+            masks_kept = self._extract_masks_from_result(
+                frame_bgr=frame_bgr,
+                result=result,
+                boxes_xyxy=boxes_kept,
+                keep_indices=keep_indices,
+            )
+
+        return DetectionOutput(
+            masks=masks_kept,
+            boxes_xyxy=boxes_kept,
+            confidences=confs_kept,
+            class_ids=cls_ids_kept,
+            class_names=class_names,
+            roles=roles,
+        )
+
+    def segment_rear_logs(
+        self,
+        image_bgr: np.ndarray,
+        conf: Optional[float] = None,
+    ) -> DetectionOutput:
+        """Detect and segment circular log ends from a rear-view truck image."""
+        return self.detect_frame(
+            frame_bgr=image_bgr,
+            target_roles=("rear_log_end",),
+            conf=conf,
+        )

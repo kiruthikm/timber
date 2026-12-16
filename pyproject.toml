@@ -1,0 +1,18 @@
+[project]
+name = "timber-cv"
+version = "0.1.0"
+description = "Timber loading video analysis, rear-view log stack audit, and yard tag reading prototype."
+readme = "README.md"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+exclude = [".venv", "data", "models", "weights", "runs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]

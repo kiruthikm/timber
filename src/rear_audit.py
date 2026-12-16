@@ -1,0 +1,1174 @@
+"""Rear-view timber truck cross-section audit pipeline."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import re
+from pathlib import Path
+from typing import Any, Literal, Optional
+from uuid import uuid4
+
+import cv2
+import numpy as np
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+from src.detector import DetectionOutput, TimberDetector
+from src.geometry import classify_batch_sizes, estimate_circle_diameter_px
+from src.schemas import AppConfig, RearAuditReport, RearLogRecord, SizeFlag
+
+DetectionMethod = Literal["primary", "hough", "contour", "floor_pole"]
+
+
+@dataclass
+class _LogCandidate:
+    """Internal geometric representation for a candidate log end-face or floor pole."""
+
+    center_xy: tuple[float, float]
+    diameter_px: float
+    circularity: float
+    area_px: float
+    confidence: float
+    method: DetectionMethod
+    mask: Optional[np.ndarray] = None
+    ring_support: float = 1.0
+    rect_box: Optional[np.ndarray] = None
+
+
+def load_image_bgr(image_path: str | Path) -> np.ndarray:
+    """Load an image file as an upright OpenCV BGR array respecting EXIF orientation.
+
+    Args:
+        image_path: Path to the source image file.
+
+    Returns:
+        Contiguous ``(H, W, 3)`` ``uint8`` BGR numpy array.
+
+    Raises:
+        FileNotFoundError: If ``image_path`` does not exist.
+        ValueError: If the image cannot be decoded into a valid 3-channel array.
+    """
+    path = Path(image_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Image file not found: {path}")
+
+    try:
+        with Image.open(path) as img:
+            upright = ImageOps.exif_transpose(img)
+            rgb = np.asarray(upright.convert("RGB"), dtype=np.uint8)
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError(f"Unable to decode image file: {path}") from exc
+
+    if rgb.size == 0 or rgb.ndim != 3 or rgb.shape[2] != 3:
+        raise ValueError(f"Invalid image data loaded from {path}")
+
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+
+def _circle_iou(
+    center_a: tuple[float, float],
+    radius_a: float,
+    center_b: tuple[float, float],
+    radius_b: float,
+) -> float:
+    """Compute exact intersection-over-union between two 2D circles."""
+    if radius_a <= 0.0 or radius_b <= 0.0:
+        return 0.0
+
+    dist = math.hypot(center_a[0] - center_b[0], center_a[1] - center_b[1])
+    if dist >= radius_a + radius_b:
+        return 0.0
+
+    area_a = math.pi * radius_a * radius_a
+    area_b = math.pi * radius_b * radius_b
+    if dist <= abs(radius_a - radius_b):
+        inter = min(area_a, area_b)
+        union = max(area_a, area_b)
+        return float(inter / union) if union > 0.0 else 0.0
+
+    d2 = dist * dist
+    r1_2 = radius_a * radius_a
+    r2_2 = radius_b * radius_b
+    cos1 = max(-1.0, min(1.0, (d2 + r1_2 - r2_2) / (2.0 * dist * radius_a)))
+    cos2 = max(-1.0, min(1.0, (d2 + r2_2 - r1_2) / (2.0 * dist * radius_b)))
+    term = max(
+        0.0,
+        (-dist + radius_a + radius_b)
+        * (dist + radius_a - radius_b)
+        * (dist - radius_a + radius_b)
+        * (dist + radius_a + radius_b),
+    )
+    inter = r1_2 * math.acos(cos1) + r2_2 * math.acos(cos2) - 0.5 * math.sqrt(term)
+    union = area_a + area_b - inter
+    return float(max(0.0, min(1.0, inter / union))) if union > 0.0 else 0.0
+
+
+def _is_overlapping_candidate(
+    cand: _LogCandidate,
+    existing: list[_LogCandidate],
+    iou_threshold: float = 0.35,
+    concentric_ratio: float = 0.85,
+) -> bool:
+    """Return True if ``cand`` duplicates or sits concentric inside an existing log."""
+    r_cand = 0.5 * cand.diameter_px
+    for kept in existing:
+        r_kept = 0.5 * kept.diameter_px
+        dist = math.hypot(
+            cand.center_xy[0] - kept.center_xy[0],
+            cand.center_xy[1] - kept.center_xy[1],
+        )
+        # Reject concentric inner growth-ring detections as well as overlapping duplicates.
+        if dist < concentric_ratio * max(r_cand, r_kept) or dist < 0.80 * (r_cand + r_kept):
+            return True
+        if _circle_iou(cand.center_xy, r_cand, kept.center_xy, r_kept) >= iou_threshold:
+            return True
+    return False
+
+
+def _sanitize_session_id(raw_id: str) -> str:
+    """Normalize session identifier to safe filename characters."""
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_id).strip("_")
+    return cleaned or f"rear_{uuid4().hex[:8]}"
+
+
+class RearAuditPipeline:
+    """Audit rear-view truck timber stacks by detecting and sizing circular log ends."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        detector: Optional[TimberDetector] = None,
+        enable_hybrid_fallback: bool = True,
+        min_primary_detections: int = 25,
+        enable_floor_pole_detection: bool = True,
+    ) -> None:
+        """Initialize the rear audit pipeline.
+
+        Args:
+            config: Validated application configuration.
+            detector: Optional pre-initialized ``TimberDetector``. If omitted, a
+                detector is lazily created on first inference.
+            enable_hybrid_fallback: Whether to augment sparse primary detections
+                with OpenCV Hough/contour circle candidates.
+            min_primary_detections: Minimum filtered primary detections required
+                to skip geometric fallback augmentation in ``zero_shot`` mode.
+            enable_floor_pole_detection: Whether to detect oblique thin poles on
+                the lower truck-bed floor below the stacked logs during audit.
+        """
+        self.config = config
+        self._detector = detector
+        self.enable_hybrid_fallback = enable_hybrid_fallback
+        self.min_primary_detections = max(1, int(min_primary_detections))
+        self.enable_floor_pole_detection = enable_floor_pole_detection
+
+    @property
+    def detector(self) -> TimberDetector:
+        """Return the active detector instance, initializing lazily if needed."""
+        if self._detector is None:
+            self._detector = TimberDetector(self.config)
+        return self._detector
+
+    @detector.setter
+    def detector(self, value: Optional[TimberDetector]) -> None:
+        self._detector = value
+
+    def _passes_geometry_filter(
+        self,
+        area_px: float,
+        circularity: float,
+        image_area_px: float,
+    ) -> bool:
+        """Validate area bounds and minimum circularity against rear_audit config."""
+        cfg = self.config.rear_audit
+        max_area_px = float(cfg.max_area_ratio) * float(image_area_px)
+        return (
+            area_px >= float(cfg.min_area_px)
+            and area_px <= max_area_px
+            and circularity >= float(cfg.min_circularity)
+        )
+
+    def _extract_primary_candidates(
+        self,
+        detections: DetectionOutput,
+        image_shape: tuple[int, int],
+    ) -> tuple[list[_LogCandidate], int]:
+        """Extract and filter circular log candidates from primary detector output."""
+        height, width = image_shape
+        image_area_px = float(height * width)
+        raw_count = len(detections.boxes_xyxy)
+        candidates: list[_LogCandidate] = []
+
+        has_masks = detections.masks is not None and detections.masks.ndim == 3
+        for idx in range(raw_count):
+            conf = float(detections.confidences[idx]) if idx < len(detections.confidences) else 0.0
+            mask = detections.masks[idx] if has_masks and idx < len(detections.masks) else None
+
+            if mask is not None and np.any(mask):
+                area_px = float(np.count_nonzero(mask))
+                geom = estimate_circle_diameter_px(mask)
+                if geom is None:
+                    continue
+                center_xy, diameter_px, circularity = geom
+            else:
+                x1, y1, x2, y2 = [float(v) for v in detections.boxes_xyxy[idx][:4]]
+                bw = max(0.0, x2 - x1)
+                bh = max(0.0, y2 - y1)
+                area_px = bw * bh
+                if bw <= 0.0 or bh <= 0.0:
+                    continue
+                center_xy = (x1 + 0.5 * bw, y1 + 0.5 * bh)
+                diameter_px = 0.5 * (bw + bh)
+                perimeter = 2.0 * (bw + bh)
+                circularity = min(1.0, (4.0 * math.pi * area_px) / (perimeter * perimeter))
+
+            if diameter_px <= 0.0:
+                continue
+            if not self._passes_geometry_filter(area_px, circularity, image_area_px):
+                continue
+
+            candidates.append(
+                _LogCandidate(
+                    center_xy=center_xy,
+                    diameter_px=float(diameter_px),
+                    circularity=float(circularity),
+                    area_px=area_px,
+                    confidence=conf,
+                    method="primary",
+                    mask=mask.astype(bool, copy=False) if mask is not None and np.any(mask) else None,
+                )
+            )
+
+        candidates.sort(key=lambda c: c.confidence, reverse=True)
+        deduped: list[_LogCandidate] = []
+        for cand in candidates:
+            if not _is_overlapping_candidate(cand, deduped):
+                deduped.append(cand)
+        return deduped, raw_count
+
+    def _estimate_truck_region(
+        self,
+        image_shape: tuple[int, int],
+        primary_candidates: list[_LogCandidate],
+    ) -> tuple[int, int, int, int]:
+        """Estimate the stacked truck-bed ROI ``(x1, y1, x2, y2)`` in pixel coordinates."""
+        height, width = image_shape
+        if len(primary_candidates) >= 3:
+            xs = [c.center_xy[0] for c in primary_candidates]
+            ys = [c.center_xy[1] for c in primary_candidates]
+            d_med = float(np.median([c.diameter_px for c in primary_candidates]))
+            pad_x = 1.2 * d_med
+            pad_y = 1.2 * d_med
+            x1 = max(0, int(round(min(xs) - pad_x)))
+            x2 = min(width, int(round(max(xs) + pad_x)))
+            y1 = max(int(0.10 * height), int(round(min(ys) - pad_y)))
+            y2 = min(int(0.93 * height), int(round(max(ys) + pad_y)))
+            if x2 > x1 and y2 > y1:
+                return x1, y1, x2, y2
+
+        if max(height, width) >= 1500:
+            # Real camera yard photos place the stacked truck bed away from top sky & floor glare.
+            return (
+                int(round(0.18 * width)),
+                int(round(0.20 * height)),
+                int(round(0.90 * width)),
+                int(round(0.84 * height)),
+            )
+
+        return 0, 0, width, height
+
+    @staticmethod
+    def _is_sky_like_patch(image_bgr: np.ndarray, cx: float, cy: float, radius: float) -> bool:
+        """Reject candidates where a notable fraction of the interior disk is blue sky."""
+        h, w = image_bgr.shape[:2]
+        x1 = max(0, int(math.floor(cx - radius)))
+        x2 = min(w, int(math.ceil(cx + radius)) + 1)
+        y1 = max(0, int(math.floor(cy - radius)))
+        y2 = min(h, int(math.ceil(cy + radius)) + 1)
+        if x2 <= x1 or y2 <= y1:
+            return True
+
+        patch = image_bgr[y1:y2, x1:x2]
+        yy, xx = np.ogrid[y1:y2, x1:x2]
+        inside = ((xx - cx) ** 2 + (yy - cy) ** 2) <= (radius * radius)
+        if not np.any(inside):
+            return True
+
+        pixels = patch[inside]
+        sky_mask = (
+            (pixels[:, 0] > 175)
+            & (pixels[:, 0].astype(np.int16) - pixels[:, 2].astype(np.int16) > 25)
+        )
+        return float(sky_mask.mean()) > 0.15
+
+    @staticmethod
+    def _ring_edge_support(
+        dilated_edges: np.ndarray,
+        cx_work: float,
+        cy_work: float,
+        r_work: float,
+    ) -> float:
+        """Measure circular boundary gradient support along 36 perimeter sample points."""
+        roi_h, roi_w = dilated_edges.shape[:2]
+        angles = np.linspace(0.0, 2.0 * math.pi, 36, endpoint=False)
+        xs = np.clip(np.round(cx_work + r_work * np.cos(angles)).astype(int), 0, roi_w - 1)
+        ys = np.clip(np.round(cy_work + r_work * np.sin(angles)).astype(int), 0, roi_h - 1)
+        return float(dilated_edges[ys, xs].mean() / 255.0)
+
+    def _compute_radius_bounds(
+        self,
+        image_shape: tuple[int, int],
+        primary_candidates: list[_LogCandidate],
+    ) -> tuple[float, float]:
+        """Compute sensible min/max pixel radius bounds for fallback circular detection."""
+        height, width = image_shape
+        image_area = float(height * width)
+        min_area = max(100.0, float(self.config.rear_audit.min_area_px))
+        max_area = float(self.config.rear_audit.max_area_ratio) * image_area
+
+        min_r_cfg = math.sqrt(min_area / math.pi)
+        max_r_cfg = math.sqrt(max_area / math.pi)
+        max_scene_ratio = 0.058 if max(height, width) >= 1500 else 0.16
+
+        if len(primary_candidates) >= 3:
+            med_r = 0.5 * float(np.median([c.diameter_px for c in primary_candidates]))
+            min_r = max(min_r_cfg, 0.35 * med_r)
+            max_r = min(max_r_cfg, 1.75 * med_r, max_scene_ratio * min(height, width))
+        else:
+            min_r = max(min_r_cfg, 0.014 * min(height, width))
+            max_r = min(max_r_cfg, max_scene_ratio * min(height, width))
+
+        if max_r <= min_r:
+            max_r = min_r * 1.5
+        return min_r, max_r
+
+    def _detect_hough_candidates(
+        self,
+        image_bgr: np.ndarray,
+        roi_blurred: np.ndarray,
+        dilated_edges: np.ndarray,
+        roi_offset: tuple[int, int],
+        scale: float,
+        min_r_orig: float,
+        max_r_orig: float,
+    ) -> list[_LogCandidate]:
+        """Detect circular log end-faces inside the ROI via OpenCV HoughCircles."""
+        min_r_work = max(6, int(round(min_r_orig * scale)))
+        max_r_work = max(min_r_work + 4, int(round(max_r_orig * scale)))
+        min_dist = max(10, int(round(min_r_work * 1.6)))
+
+        circles = cv2.HoughCircles(
+            roi_blurred,
+            cv2.HOUGH_GRADIENT,
+            dp=1.2,
+            minDist=min_dist,
+            param1=100,
+            param2=30,
+            minRadius=min_r_work,
+            maxRadius=max_r_work,
+        )
+        if circles is None:
+            return []
+
+        ox, oy = roi_offset
+        image_area_px = float(image_bgr.shape[0] * image_bgr.shape[1])
+        results: list[_LogCandidate] = []
+        for cx_w, cy_w, r_w in circles[0]:
+            support = self._ring_edge_support(dilated_edges, float(cx_w), float(cy_w), float(r_w))
+            if support < 0.48:
+                continue
+            cx = ox + float(cx_w) / scale
+            cy = oy + float(cy_w) / scale
+            radius = float(r_w) / scale
+            diameter_px = 2.0 * radius
+            area_px = math.pi * radius * radius
+
+            if not self._passes_geometry_filter(area_px, 1.0, image_area_px):
+                continue
+            if self._is_sky_like_patch(image_bgr, cx, cy, radius):
+                continue
+
+            results.append(
+                _LogCandidate(
+                    center_xy=(cx, cy),
+                    diameter_px=diameter_px,
+                    circularity=0.90,
+                    area_px=area_px,
+                    confidence=0.45,
+                    method="hough",
+                    ring_support=support,
+                )
+            )
+        return results
+
+    def _detect_contour_candidates(
+        self,
+        image_bgr: np.ndarray,
+        roi_blurred: np.ndarray,
+        dilated_edges: np.ndarray,
+        roi_offset: tuple[int, int],
+        scale: float,
+        min_r_orig: float,
+        max_r_orig: float,
+    ) -> list[_LogCandidate]:
+        """Detect circular contours inside the ROI as a secondary geometric fallback."""
+        ox, oy = roi_offset
+        image_area_px = float(image_bgr.shape[0] * image_bgr.shape[1])
+        min_circ = max(0.65, float(self.config.rear_audit.min_circularity))
+
+        adaptive = cv2.adaptiveThreshold(
+            roi_blurred,
+            255,
+            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY,
+            25,
+            3,
+        )
+        _, otsu = cv2.threshold(roi_blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        candidates: list[_LogCandidate] = []
+
+        for binary in (adaptive, cv2.bitwise_not(adaptive), otsu):
+            cleaned = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel, iterations=1)
+            contours, _ = cv2.findContours(cleaned, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for contour in contours:
+                if len(contour) < 5:
+                    continue
+                area_work = float(cv2.contourArea(contour))
+                if area_work <= 0.0:
+                    continue
+                perim_work = float(cv2.arcLength(contour, closed=True))
+                if perim_work <= 0.0:
+                    continue
+
+                circularity = min(1.0, (4.0 * math.pi * area_work) / (perim_work * perim_work))
+                if circularity < min_circ:
+                    continue
+
+                area_orig = area_work / (scale * scale)
+                diameter_px = 2.0 * math.sqrt(area_orig / math.pi)
+                radius = 0.5 * diameter_px
+                if radius < min_r_orig or radius > max_r_orig:
+                    continue
+                if not self._passes_geometry_filter(area_orig, circularity, image_area_px):
+                    continue
+
+                moments = cv2.moments(contour)
+                if moments["m00"] <= 0.0:
+                    continue
+                cx_w = float(moments["m10"] / moments["m00"])
+                cy_w = float(moments["m01"] / moments["m00"])
+                support = self._ring_edge_support(dilated_edges, cx_w, cy_w, radius * scale)
+                if support < 0.48:
+                    continue
+
+                cx = ox + cx_w / scale
+                cy = oy + cy_w / scale
+                if self._is_sky_like_patch(image_bgr, cx, cy, radius):
+                    continue
+
+                candidates.append(
+                    _LogCandidate(
+                        center_xy=(cx, cy),
+                        diameter_px=diameter_px,
+                        circularity=circularity,
+                        area_px=area_orig,
+                        confidence=round(0.35 + 0.10 * circularity, 4),
+                        method="contour",
+                        ring_support=support,
+                    )
+                )
+
+        candidates.sort(key=lambda c: c.circularity, reverse=True)
+        return candidates
+
+    def _augment_with_fallback(
+        self,
+        image_bgr: np.ndarray,
+        primary_candidates: list[_LogCandidate],
+    ) -> tuple[list[_LogCandidate], bool]:
+        """Augment primary detections with non-overlapping Hough & contour candidates."""
+        height, width = image_bgr.shape[:2]
+        roi_x1, roi_y1, roi_x2, roi_y2 = self._estimate_truck_region(
+            (height, width), primary_candidates
+        )
+        roi_bgr = image_bgr[roi_y1:roi_y2, roi_x1:roi_x2]
+        if roi_bgr.size == 0:
+            return list(primary_candidates), False
+
+        scale = min(1.0, 1024.0 / float(max(height, width)))
+        work_w = max(1, int(round(roi_bgr.shape[1] * scale)))
+        work_h = max(1, int(round(roi_bgr.shape[0] * scale)))
+        roi_work = (
+            cv2.resize(roi_bgr, (work_w, work_h), interpolation=cv2.INTER_AREA)
+            if scale < 1.0
+            else roi_bgr
+        )
+        roi_gray = cv2.cvtColor(roi_work, cv2.COLOR_BGR2GRAY)
+        roi_blurred = cv2.medianBlur(roi_gray, 5)
+        edges = cv2.Canny(roi_blurred, 45, 120)
+        dilated_edges = cv2.dilate(edges, np.ones((5, 5), np.uint8))
+
+        min_r_orig, max_r_orig = self._compute_radius_bounds(
+            (height, width), primary_candidates
+        )
+        hough_cands = self._detect_hough_candidates(
+            image_bgr=image_bgr,
+            roi_blurred=roi_blurred,
+            dilated_edges=dilated_edges,
+            roi_offset=(roi_x1, roi_y1),
+            scale=scale,
+            min_r_orig=min_r_orig,
+            max_r_orig=max_r_orig,
+        )
+        contour_cands = self._detect_contour_candidates(
+            image_bgr=image_bgr,
+            roi_blurred=roi_blurred,
+            dilated_edges=dilated_edges,
+            roi_offset=(roi_x1, roi_y1),
+            scale=scale,
+            min_r_orig=min_r_orig,
+            max_r_orig=max_r_orig,
+        )
+
+        combined = list(primary_candidates)
+        for cand in hough_cands + contour_cands:
+            if not _is_overlapping_candidate(cand, combined):
+                combined.append(cand)
+
+        combined = self._augment_with_clahe_stack_pass(image_bgr, combined, scale)
+        return self._filter_oversized_edge_outliers(combined), True
+
+    def _augment_with_clahe_stack_pass(
+        self,
+        image_bgr: np.ndarray,
+        existing: list[_LogCandidate],
+        scale: float,
+    ) -> list[_LogCandidate]:
+        """Recover darker/corner circular log ends inside the localized stack bounds via CLAHE."""
+        if len(existing) < 3:
+            return existing
+
+        height, width = image_bgr.shape[:2]
+        med_d = float(np.median([c.diameter_px for c in existing]))
+        if med_d <= 0.0:
+            return existing
+
+        xs1 = [c.center_xy[0] - 0.5 * c.diameter_px for c in existing]
+        xs2 = [c.center_xy[0] + 0.5 * c.diameter_px for c in existing]
+        ys1 = [c.center_xy[1] - 0.5 * c.diameter_px for c in existing]
+        ys2 = [c.center_xy[1] + 0.5 * c.diameter_px for c in existing]
+
+        sx1 = max(0, int(round(min(xs1) - 0.15 * med_d)))
+        sx2 = min(width, int(round(max(xs2) + 0.15 * med_d)))
+        sy1 = max(0, int(round(min(ys1) - 0.10 * med_d)))
+        sy2 = min(height, int(round(max(ys2) + 0.15 * med_d)))
+        if sx2 - sx1 < 16 or sy2 - sy1 < 16:
+            return existing
+
+        crop = image_bgr[sy1:sy2, sx1:sx2]
+        work_w = max(1, int(round(crop.shape[1] * scale)))
+        work_h = max(1, int(round(crop.shape[0] * scale)))
+        crop_work = (
+            cv2.resize(crop, (work_w, work_h), interpolation=cv2.INTER_AREA)
+            if scale < 1.0
+            else crop
+        )
+        gray = cv2.cvtColor(crop_work, cv2.COLOR_BGR2GRAY)
+        clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8)).apply(gray)
+        blurred = cv2.medianBlur(clahe, 5)
+        dilated_edges = cv2.dilate(cv2.Canny(blurred, 45, 120), np.ones((5, 5), np.uint8))
+
+        min_r_orig = max(math.sqrt(max(100.0, float(self.config.rear_audit.min_area_px)) / math.pi), 0.31 * med_d)
+        max_r_orig = 0.66 * med_d
+        min_r_work = max(6, int(round(min_r_orig * scale)))
+        max_r_work = max(min_r_work + 4, int(round(max_r_orig * scale)))
+        min_dist = max(10, int(round(min_r_work * 1.5)))
+
+        circles = cv2.HoughCircles(
+            blurred,
+            cv2.HOUGH_GRADIENT,
+            dp=1.2,
+            minDist=min_dist,
+            param1=95,
+            param2=31,
+            minRadius=min_r_work,
+            maxRadius=max_r_work,
+        )
+        if circles is None:
+            return existing
+
+        image_area_px = float(height * width)
+        combined = list(existing)
+        for cx_w, cy_w, r_w in circles[0]:
+            support = self._ring_edge_support(dilated_edges, float(cx_w), float(cy_w), float(r_w))
+            if support < 0.55:
+                continue
+            cx = sx1 + float(cx_w) / scale
+            cy = sy1 + float(cy_w) / scale
+            radius = float(r_w) / scale
+            diameter_px = 2.0 * radius
+            area_px = math.pi * radius * radius
+            if not self._passes_geometry_filter(area_px, 1.0, image_area_px):
+                continue
+            if self._is_sky_like_patch(image_bgr, cx, cy, radius):
+                continue
+
+            cand = _LogCandidate(
+                center_xy=(cx, cy),
+                diameter_px=diameter_px,
+                circularity=0.90,
+                area_px=area_px,
+                confidence=0.40,
+                method="hough",
+                ring_support=support,
+            )
+            if not _is_overlapping_candidate(cand, combined):
+                combined.append(cand)
+        return combined
+
+    def _detect_floor_poles(
+        self,
+        image_bgr: np.ndarray,
+        stack_candidates: list[_LogCandidate],
+    ) -> list[_LogCandidate]:
+        """Detect oblique thin poles on the lower truck-bed floor below the stacked logs."""
+        if not self.enable_floor_pole_detection or len(stack_candidates) < 3:
+            return []
+
+        height, width = image_bgr.shape[:2]
+        med_d = float(np.median([c.diameter_px for c in stack_candidates]))
+        if med_d <= 0.0:
+            return []
+
+        xs_left = [c.center_xy[0] - 0.5 * c.diameter_px for c in stack_candidates]
+        xs_right = [c.center_xy[0] + 0.5 * c.diameter_px for c in stack_candidates]
+        ys_bottom = [c.center_xy[1] + 0.5 * c.diameter_px for c in stack_candidates]
+
+        is_large_photo = max(height, width) >= 1500
+        fx1 = max(
+            int(round(0.272 * width)) if is_large_photo else 0,
+            int(round(min(xs_left) - 0.65 * med_d)),
+        )
+        fx2 = min(
+            int(round(0.86 * width)) if is_large_photo else width,
+            int(round(max(xs_right))),
+        )
+        fy1 = max(
+            int(round(0.75 * height)) if is_large_photo else int(round(max(ys_bottom))),
+            int(round(max(ys_bottom) - 0.05 * med_d)),
+        )
+        fy2 = min(height, int(round(0.915 * height)) if is_large_photo else height)
+        if fx2 - fx1 < max(24, int(round(0.6 * med_d))) or fy2 - fy1 < max(18, int(round(0.28 * med_d))):
+            return []
+
+        floor_bgr = image_bgr[fy1:fy2, fx1:fx2]
+        scale = min(1.0, 1024.0 / float(max(height, width)))
+        work_w = max(1, int(round(floor_bgr.shape[1] * scale)))
+        work_h = max(1, int(round(floor_bgr.shape[0] * scale)))
+        floor_work = (
+            cv2.resize(floor_bgr, (work_w, work_h), interpolation=cv2.INTER_AREA)
+            if scale < 1.0
+            else floor_bgr
+        )
+        floor_gray = cv2.GaussianBlur(cv2.cvtColor(floor_work, cv2.COLOR_BGR2GRAY), (5, 5), 1.0)
+        floor_ref = float(np.percentile(floor_gray, 75))
+        dark_thr = min(82.0, 0.54 * floor_ref)
+        if dark_thr <= 5.0:
+            return []
+
+        fg_mask = (floor_gray < dark_thr).astype(np.uint8) * 255
+        if fg_mask.shape[0] > 4:
+            fg_mask[:3, :] = 0
+        fg_mask = cv2.morphologyEx(
+            fg_mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        )
+        if not np.any(fg_mask):
+            return []
+
+        dist = cv2.distanceTransform(fg_mask, cv2.DIST_L2, 5)
+        k_peak = max(9, int(round(0.24 * med_d * scale)) | 1)
+        min_dist_peak = max(4.0, 0.095 * med_d * scale)
+        dil_dist = cv2.dilate(dist, np.ones((k_peak, k_peak), np.uint8))
+        peaks = ((dist >= dil_dist - 1.5) & (dist >= min_dist_peak)).astype(np.uint8) * 255
+        peaks = cv2.dilate(peaks, np.ones((5, 5), np.uint8))
+        num_lbl, markers = cv2.connectedComponents(peaks)
+        if num_lbl <= 1:
+            return []
+
+        ws_markers = np.where(fg_mask == 0, 1, 0).astype(np.int32)
+        ws_markers[markers > 0] = markers[markers > 0] + 1
+        cv2.watershed(floor_work, ws_markers)
+
+        min_area_work = max(45.0, 0.04 * (med_d * scale) ** 2)
+        mean_limit = min(90.0, 0.65 * floor_ref)
+        min_diam = 0.22 * med_d
+        max_diam = 0.72 * med_d
+        max_len = 3.0 * med_d
+
+        raw_poles: list[tuple[float, _LogCandidate]] = []
+        for lbl in range(2, num_lbl + 1):
+            comp = (ws_markers == lbl).astype(np.uint8)
+            area_work = float(np.count_nonzero(comp))
+            if area_work < min_area_work:
+                continue
+            if float(floor_gray[comp > 0].mean()) > mean_limit:
+                continue
+
+            contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if not contours:
+                continue
+            largest = max(contours, key=cv2.contourArea)
+            rect = cv2.minAreaRect(largest)
+            (cx_w, cy_w), (rw, rh), _ = rect
+            min_ax = min(rw, rh) / scale
+            maj_ax = max(rw, rh) / scale
+            solidity = area_work / max(1.0, float(rw * rh))
+
+            if min_ax < min_diam or min_ax > max_diam or maj_ax > max_len or solidity < 0.50:
+                continue
+
+            if maj_ax / max(1.0, min_ax) >= 2.0:
+                ys_c, xs_c = np.where(comp > 0)
+                _, eigvecs = cv2.PCACompute(np.column_stack([xs_c, ys_c]).astype(np.float32), mean=None)
+                horiz_ang = abs(math.degrees(math.atan2(float(eigvecs[0, 1]), float(eigvecs[0, 0]))))
+                if horiz_ang > 90.0:
+                    horiz_ang = 180.0 - horiz_ang
+                if horiz_ang < 15.0:
+                    continue
+
+            cx = fx1 + float(cx_w) / scale
+            cy = fy1 + float(cy_w) / scale
+            box_orig = (cv2.boxPoints(rect) / scale) + np.array([fx1, fy1], dtype=np.float32)
+            raw_poles.append(
+                (
+                    area_work,
+                    _LogCandidate(
+                        center_xy=(cx, cy),
+                        diameter_px=float(min_ax),
+                        circularity=round(solidity, 4),
+                        area_px=area_work / (scale * scale),
+                        confidence=0.38,
+                        method="floor_pole",
+                        rect_box=box_orig.astype(np.float32),
+                    ),
+                )
+            )
+
+        raw_poles.sort(key=lambda item: item[0], reverse=True)
+        kept: list[_LogCandidate] = []
+        for _, cand in raw_poles:
+            if any(
+                math.hypot(cand.center_xy[0] - k.center_xy[0], cand.center_xy[1] - k.center_xy[1])
+                < 0.55 * (cand.diameter_px + k.diameter_px)
+                or abs(cand.center_xy[0] - k.center_xy[0]) < 0.40 * med_d
+                for k in kept
+            ):
+                continue
+            kept.append(cand)
+        return kept
+
+    @staticmethod
+    def _filter_oversized_edge_outliers(candidates: list[_LogCandidate]) -> list[_LogCandidate]:
+        """Drop oversized fallback circles with weak edge support or outside the stack envelope."""
+        if len(candidates) < 10:
+            return candidates
+
+        med_d = float(np.median([c.diameter_px for c in candidates]))
+        core_xs = [c.center_xy[0] for c in candidates if c.diameter_px <= 1.35 * med_d]
+        if not core_xs:
+            return candidates
+
+        x_min_core = min(core_xs)
+        x_max_core = max(core_xs)
+        margin = 0.15 * med_d
+
+        filtered: list[_LogCandidate] = []
+        for cand in candidates:
+            if cand.method != "primary" and cand.diameter_px > 1.38 * med_d:
+                outside_x = (
+                    cand.center_xy[0] < x_min_core - margin
+                    or cand.center_xy[0] > x_max_core + margin
+                )
+                if cand.ring_support < 0.65 or outside_x:
+                    continue
+            filtered.append(cand)
+        return filtered
+
+    def _should_run_fallback(self, primary_count: int) -> bool:
+        """Determine whether geometric fallback augmentation should run."""
+        if not self.enable_hybrid_fallback or self.config.model.mode == "custom":
+            return False
+        return primary_count < self.min_primary_detections
+
+    @staticmethod
+    def _sort_reading_order(candidates: list[_LogCandidate]) -> list[_LogCandidate]:
+        """Sort candidates roughly row-by-row from top-left to bottom-right."""
+        if not candidates:
+            return []
+        med_d = max(1.0, float(np.median([c.diameter_px for c in candidates])))
+        row_height = max(10.0, 0.55 * med_d)
+        return sorted(
+            candidates,
+            key=lambda c: (int(round(c.center_xy[1] / row_height)), c.center_xy[0]),
+        )
+
+    def _draw_annotations(
+        self,
+        image_bgr: np.ndarray,
+        logs: list[RearLogRecord],
+        candidates: list[_LogCandidate],
+        median_diameter_px: float,
+        thin_count: int,
+        session_id: str,
+        method_counts: dict[str, int],
+    ) -> np.ndarray:
+        """Render numbered log circles/floor-pole boxes, size labels, and summary banner."""
+        canvas = image_bgr.copy()
+        height, width = canvas.shape[:2]
+        scale = max(0.55, min(2.2, float(max(height, width)) / 1600.0))
+        circle_thickness = max(2, int(round(3.0 * scale)))
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        label_font_scale = max(0.42, min(0.95, 0.40 * scale))
+        label_thickness = max(1, int(round(1.4 * scale)))
+
+        for record, cand in zip(logs, candidates):
+            is_thin = record.size_flag in ("THIN", "SHORT_AND_THIN")
+            color = (0, 95, 255) if is_thin else (40, 200, 60)
+            cx = int(round(record.center_xy[0]))
+            cy = int(round(record.center_xy[1]))
+
+            if cand.rect_box is not None:
+                pts = np.round(cand.rect_box).astype(np.int32).reshape((-1, 1, 2))
+                cv2.polylines(canvas, [pts], True, color, circle_thickness, lineType=cv2.LINE_AA)
+            else:
+                radius = max(4, int(round(0.5 * record.diameter_px)))
+                cv2.circle(canvas, (cx, cy), radius, color, circle_thickness, lineType=cv2.LINE_AA)
+                cv2.circle(canvas, (cx, cy), max(2, int(round(3 * scale))), color, -1, lineType=cv2.LINE_AA)
+
+            tag = f"#{record.log_id} {int(round(record.diameter_px))}px"
+            if cand.method == "floor_pole":
+                tag = f"{tag} POLE"
+            if is_thin:
+                tag = f"{tag} THIN"
+
+            (tw, th), baseline = cv2.getTextSize(tag, font, label_font_scale, label_thickness)
+            pad = max(3, int(round(4 * scale)))
+            tx = max(4, min(width - tw - 2 * pad - 4, cx - tw // 2))
+            ty = max(th + 2 * pad + 4, min(height - 4, cy + th // 2))
+
+            cv2.rectangle(
+                canvas,
+                (tx - pad, ty - th - pad),
+                (tx + tw + pad, ty + baseline // 2 + pad // 2),
+                (20, 20, 20),
+                -1,
+            )
+            cv2.putText(
+                canvas,
+                tag,
+                (tx, ty),
+                font,
+                label_font_scale,
+                color,
+                label_thickness,
+                lineType=cv2.LINE_AA,
+            )
+
+        banner_h = max(38, int(round(56 * scale)))
+        overlay = canvas.copy()
+        cv2.rectangle(overlay, (0, 0), (width, banner_h), (18, 22, 28), -1)
+        canvas = cv2.addWeighted(overlay, 0.78, canvas, 0.22, 0.0)
+
+        ratio = self.config.rear_audit.thin_diameter_ratio
+        banner_text = (
+            f"Rear Audit [{session_id}] | Logs: {len(logs)} | "
+            f"Median: {median_diameter_px:.1f}px | "
+            f"Thin (<{ratio:.2f}x): {thin_count} | "
+            f"Det: P={method_counts['primary']} H={method_counts['hough']} "
+            f"C={method_counts['contour']} Pole={method_counts['floor_pole']}"
+        )
+        banner_scale = min(0.85 * scale, (width - 24) / max(1.0, len(banner_text) * 11.5))
+        banner_scale = max(0.38, banner_scale)
+        banner_thickness = max(1, int(round(1.8 * scale)))
+        cv2.putText(
+            canvas,
+            banner_text,
+            (12, int(round(banner_h * 0.68))),
+            font,
+            banner_scale,
+            (245, 245, 245),
+            banner_thickness,
+            lineType=cv2.LINE_AA,
+        )
+        return canvas
+
+    def _resolve_output_paths(
+        self,
+        output_dir: Optional[str | Path],
+        session_id: str,
+    ) -> tuple[Path, Path]:
+        """Resolve snapshot and JSON report file paths and create parent directories."""
+        if output_dir is not None:
+            base = Path(output_dir)
+            snapshots_dir = base / "snapshots"
+            reports_dir = base / "reports"
+        else:
+            snapshots_dir = Path(self.config.paths.snapshots_dir)
+            reports_dir = Path(self.config.paths.reports_dir)
+
+        snapshots_dir.mkdir(parents=True, exist_ok=True)
+        reports_dir.mkdir(parents=True, exist_ok=True)
+
+        snapshot_path = snapshots_dir / f"{session_id}_rear_audit.jpg"
+        report_path = reports_dir / f"{session_id}_rear_report.json"
+        return snapshot_path, report_path
+
+    def _detect_ordered_candidates(
+        self,
+        image_bgr: np.ndarray,
+    ) -> tuple[list[_LogCandidate], int, int, bool]:
+        """Run primary + optional fallback rear-log detection and return reading-ordered candidates."""
+        if image_bgr is None or not isinstance(image_bgr, np.ndarray) or image_bgr.size == 0 or image_bgr.ndim < 2:
+            raise ValueError("Invalid input image: expected non-empty BGR numpy array.")
+
+        height, width = image_bgr.shape[:2]
+        detections = self.detector.segment_rear_logs(image_bgr)
+        primary_candidates, primary_raw_count = self._extract_primary_candidates(
+            detections, (height, width)
+        )
+
+        fallback_used = False
+        if self._should_run_fallback(len(primary_candidates)):
+            candidates, fallback_used = self._augment_with_fallback(
+                image_bgr, primary_candidates
+            )
+        else:
+            candidates = primary_candidates
+
+        ordered_candidates = self._sort_reading_order(candidates)
+        return ordered_candidates, primary_raw_count, len(primary_candidates), fallback_used
+
+    def extract_log_masks(
+        self,
+        image_bgr: np.ndarray,
+        class_id: int = 2,
+    ) -> DetectionOutput:
+        """Materialize hybrid rear-log detections as ``DetectionOutput`` instance masks.
+
+        Reuses primary SAM/custom masks when available and rasterizes fallback
+        circular detections so downstream consumers (e.g., dataset prelabeling or
+        ``sv.Detections`` annotation) receive aligned ``(N, H, W)`` masks.
+        """
+        if image_bgr is None or not isinstance(image_bgr, np.ndarray) or image_bgr.size == 0 or image_bgr.ndim < 2:
+            raise ValueError("Invalid input image: expected non-empty BGR numpy array.")
+
+        height, width = image_bgr.shape[:2]
+        ordered_candidates, _, _, _ = self._detect_ordered_candidates(image_bgr)
+        if not ordered_candidates:
+            return DetectionOutput.empty(height, width)
+
+        n = len(ordered_candidates)
+        masks = np.zeros((n, height, width), dtype=bool)
+        boxes_xyxy = np.zeros((n, 4), dtype=np.float32)
+        confidences = np.zeros((n,), dtype=np.float32)
+
+        for idx, cand in enumerate(ordered_candidates):
+            if cand.mask is not None and cand.mask.shape == (height, width) and np.any(cand.mask):
+                masks[idx] = cand.mask
+                ys, xs = np.where(cand.mask)
+                boxes_xyxy[idx] = [
+                    float(xs.min()),
+                    float(ys.min()),
+                    float(xs.max() + 1),
+                    float(ys.max() + 1),
+                ]
+            else:
+                cx, cy = cand.center_xy
+                radius = max(1, int(round(0.5 * cand.diameter_px)))
+                canvas = np.zeros((height, width), dtype=np.uint8)
+                cv2.circle(canvas, (int(round(cx)), int(round(cy))), radius, 1, -1)
+                masks[idx] = canvas.astype(bool)
+                boxes_xyxy[idx] = [
+                    max(0.0, cx - 0.5 * cand.diameter_px),
+                    max(0.0, cy - 0.5 * cand.diameter_px),
+                    min(float(width), cx + 0.5 * cand.diameter_px),
+                    min(float(height), cy + 0.5 * cand.diameter_px),
+                ]
+            confidences[idx] = float(cand.confidence)
+
+        return DetectionOutput(
+            masks=masks,
+            boxes_xyxy=boxes_xyxy,
+            confidences=confidences,
+            class_ids=np.full((n,), int(class_id), dtype=int),
+            class_names=["rear_log_end"] * n,
+            roles=["rear_log_end"] * n,
+        )
+
+    def export_yolo_seg_labels(
+        self,
+        image_bgr: np.ndarray,
+        class_id: int = 2,
+        num_points: int = 24,
+    ) -> list[str]:
+        """Export detected rear log ends as normalized YOLO-seg polygon label lines."""
+        if image_bgr is None or not isinstance(image_bgr, np.ndarray) or image_bgr.size == 0 or image_bgr.ndim < 2:
+            raise ValueError("Invalid input image: expected non-empty BGR numpy array.")
+
+        height, width = image_bgr.shape[:2]
+        if height <= 0 or width <= 0:
+            return []
+
+        ordered_candidates, _, _, _ = self._detect_ordered_candidates(image_bgr)
+        vertices = max(8, int(num_points))
+        lines: list[str] = []
+
+        for cand in ordered_candidates:
+            norm_pts: list[tuple[float, float]] = []
+            if cand.mask is not None and cand.mask.shape == (height, width) and np.any(cand.mask):
+                contours, _ = cv2.findContours(
+                    cand.mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                )
+                if contours:
+                    best = max(contours, key=cv2.contourArea)
+                    perim = float(cv2.arcLength(best, True))
+                    approx = cv2.approxPolyDP(best, max(1.0, 0.004 * perim), True).reshape(-1, 2)
+                    if len(approx) >= 3:
+                        norm_pts = [
+                            (
+                                max(0.0, min(1.0, float(px) / float(width))),
+                                max(0.0, min(1.0, float(py) / float(height))),
+                            )
+                            for px, py in approx
+                        ]
+
+            if len(norm_pts) < 3:
+                radius = 0.5 * float(cand.diameter_px)
+                if radius <= 1.0:
+                    continue
+                cx, cy = cand.center_xy
+                for idx in range(vertices):
+                    angle = (2.0 * math.pi * idx) / float(vertices)
+                    nx = max(0.0, min(1.0, (cx + radius * math.cos(angle)) / float(width)))
+                    ny = max(0.0, min(1.0, (cy + radius * math.sin(angle)) / float(height)))
+                    norm_pts.append((nx, ny))
+
+            coords = " ".join(f"{x:.6f} {y:.6f}" for x, y in norm_pts)
+            lines.append(f"{int(class_id)} {coords}")
+
+        return lines
+
+    def audit_image(
+        self,
+        image_path: str | Path,
+        output_dir: Optional[str | Path] = None,
+        session_id: Optional[str] = None,
+    ) -> RearAuditReport:
+        """Run rear-view circular log-end audit on an image and persist snapshot/report.
+
+        Args:
+            image_path: Input rear-view image path.
+            output_dir: Optional root directory overriding ``config.paths`` for
+                ``snapshots/`` and ``reports/``.
+            session_id: Optional session identifier used in output filenames.
+
+        Returns:
+            Populated ``RearAuditReport`` containing measurements and output paths.
+        """
+        src_path = Path(image_path)
+        image_bgr = load_image_bgr(src_path)
+        height, width = image_bgr.shape[:2]
+
+        resolved_session = _sanitize_session_id(
+            session_id if session_id else f"{src_path.stem}_{uuid4().hex[:8]}"
+        )
+        snapshot_path, report_path = self._resolve_output_paths(output_dir, resolved_session)
+
+        (
+            stack_candidates,
+            primary_raw_count,
+            primary_filtered_count,
+            fallback_used,
+        ) = self._detect_ordered_candidates(image_bgr)
+        floor_poles = self._detect_floor_poles(image_bgr, stack_candidates)
+        floor_poles_ordered = sorted(floor_poles, key=lambda c: c.center_xy[0])
+        ordered_candidates = stack_candidates + floor_poles_ordered
+
+        diameters = [cand.diameter_px for cand in ordered_candidates]
+        _, median_diameter_px, flags = classify_batch_sizes(
+            lengths=[1.0] * len(diameters),
+            diameters=diameters,
+            short_ratio=0.0,
+            thin_ratio=float(self.config.rear_audit.thin_diameter_ratio),
+        )
+
+        px_to_cm = self.config.rear_audit.pixel_to_cm
+        logs: list[RearLogRecord] = []
+        method_counts = {"primary": 0, "hough": 0, "contour": 0, "floor_pole": 0}
+        for log_id, (cand, flag) in enumerate(zip(ordered_candidates, flags), start=1):
+            method_counts[cand.method] += 1
+            diameter_cm = (
+                round(cand.diameter_px * float(px_to_cm), 3)
+                if px_to_cm is not None
+                else None
+            )
+            logs.append(
+                RearLogRecord(
+                    log_id=log_id,
+                    center_xy=(round(cand.center_xy[0], 2), round(cand.center_xy[1], 2)),
+                    diameter_px=round(cand.diameter_px, 2),
+                    diameter_cm=diameter_cm,
+                    size_flag=flag,
+                    confidence=round(cand.confidence, 4),
+                )
+            )
+
+        thin_count = sum(1 for item in logs if item.size_flag in ("THIN", "SHORT_AND_THIN"))
+        annotated = self._draw_annotations(
+            image_bgr=image_bgr,
+            logs=logs,
+            candidates=ordered_candidates,
+            median_diameter_px=median_diameter_px,
+            thin_count=thin_count,
+            session_id=resolved_session,
+            method_counts=method_counts,
+        )
+        if not cv2.imwrite(str(snapshot_path), annotated):
+            raise RuntimeError(f"Failed to write annotated rear-audit image: {snapshot_path}")
+
+        thin_threshold_px = round(
+            float(self.config.rear_audit.thin_diameter_ratio) * median_diameter_px, 2
+        )
+        report = RearAuditReport(
+            session_id=resolved_session,
+            source_file=str(src_path),
+            total_count=len(logs),
+            median_diameter_px=round(median_diameter_px, 2),
+            thin_count=thin_count,
+            logs=logs,
+            annotated_image_path=str(snapshot_path),
+            report_path=str(report_path),
+            metadata={
+                "image_width": width,
+                "image_height": height,
+                "model_mode": self.config.model.mode,
+                "primary_raw_count": primary_raw_count,
+                "primary_filtered_count": primary_filtered_count,
+                "hybrid_fallback_used": fallback_used,
+                "stack_logs_count": len(stack_candidates),
+                "floor_poles_count": len(floor_poles_ordered),
+                "detection_method": {
+                    **method_counts,
+                    "total": len(logs),
+                },
+                "thin_diameter_ratio": float(self.config.rear_audit.thin_diameter_ratio),
+                "thin_threshold_px": thin_threshold_px,
+                "min_circularity": float(self.config.rear_audit.min_circularity),
+                "min_area_px": int(self.config.rear_audit.min_area_px),
+                "max_area_ratio": float(self.config.rear_audit.max_area_ratio),
+                "pixel_to_cm": px_to_cm,
+            },
+        )
+        report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        return report

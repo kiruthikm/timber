@@ -1,0 +1,57 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.pytest_tmp/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# Virtual environments and local secrets
+.venv/
+venv/
+env/
+.env
+.env.*
+
+# Model weights and training outputs
+*.pt
+*.pth
+*.onnx
+*.engine
+*.safetensors
+weights/
+runs/
+models/*
+!models/.gitkeep
+
+# Raw, extracted, dataset, and generated output artifacts (preserve empty dirs)
+data/*
+!data/raw/
+!data/keyframes/
+!data/outputs/
+
+data/raw/*
+!data/raw/.gitkeep
+
+data/keyframes/*
+!data/keyframes/.gitkeep
+
+data/outputs/*
+!data/outputs/snapshots/
+!data/outputs/reports/
+
+data/outputs/snapshots/*
+!data/outputs/snapshots/.gitkeep
+
+data/outputs/reports/*
+!data/outputs/reports/.gitkeep
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db

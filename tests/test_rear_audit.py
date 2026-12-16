@@ -1,0 +1,318 @@
+"""Verification tests for src.rear_audit."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+from PIL import Image
+
+from src.detector import DetectionOutput
+from src.rear_audit import (
+    RearAuditPipeline,
+    _LogCandidate,
+    _is_overlapping_candidate,
+    load_image_bgr,
+)
+from src.schemas import AppConfig, RearAuditReport
+
+
+class _MockRearDetector:
+    """Deterministic mock detector returning preset rear_log_end masks."""
+
+    def __init__(self, output: DetectionOutput) -> None:
+        self._output = output
+        self.calls = 0
+
+    def segment_rear_logs(self, image_bgr: np.ndarray, conf=None) -> DetectionOutput:
+        self.calls += 1
+        return self._output
+
+
+def test_load_image_bgr_respects_exif_orientation(tmp_path: Path) -> None:
+    """EXIF orientation tag 6 (90 CW display) is transposed upright on load."""
+    # Create a landscape 40x20 raw image with top half red (in RGB) and bottom half blue
+    rgb = np.zeros((20, 40, 3), dtype=np.uint8)
+    rgb[:10, :, 0] = 255
+    rgb[10:, :, 2] = 255
+    img = Image.fromarray(rgb)
+    exif = img.getexif()
+    exif[274] = 6  # Rotate 270 CW / 90 CCW stored -> upright should be 40x20 portrait (H=40, W=20)
+    out_path = tmp_path / "rotated.jpg"
+    img.save(out_path, exif=exif)
+
+    loaded = load_image_bgr(out_path)
+    assert loaded.shape == (40, 20, 3)
+
+
+def test_rear_audit_pipeline_detects_thin_logs_and_writes_outputs(tmp_path: Path) -> None:
+    """RearAuditPipeline measures circular masks, flags THIN outliers, and saves snapshot/JSON."""
+    h, w = 300, 400
+    img = np.full((h, w, 3), 40, dtype=np.uint8)
+    img_path = tmp_path / "rear_test.jpg"
+    assert cv2.imwrite(str(img_path), img)
+
+    # 3 normal logs (radius 30 -> diam ~60) and 1 thin log (radius 15 -> diam ~30 < 0.75 * 60 = 45)
+    specs = [
+        (100, 120, 30, 0.90),
+        (200, 120, 30, 0.88),
+        (300, 120, 30, 0.85),
+        (150, 220, 15, 0.80),
+    ]
+    masks = np.zeros((len(specs), h, w), dtype=bool)
+    boxes = np.zeros((len(specs), 4), dtype=np.float32)
+    confs = np.zeros((len(specs),), dtype=np.float32)
+    for i, (cx, cy, r, c) in enumerate(specs):
+        canvas = np.zeros((h, w), dtype=np.uint8)
+        cv2.circle(canvas, (cx, cy), r, 1, -1)
+        masks[i] = canvas.astype(bool)
+        boxes[i] = [cx - r, cy - r, cx + r, cy + r]
+        confs[i] = c
+
+    det_out = DetectionOutput(
+        masks=masks,
+        boxes_xyxy=boxes,
+        confidences=confs,
+        class_ids=np.zeros((len(specs),), dtype=int),
+        class_names=["round log end"] * len(specs),
+        roles=["rear_log_end"] * len(specs),
+    )
+
+    cfg = AppConfig()
+    cfg.rear_audit.pixel_to_cm = 0.5
+    mock_det = _MockRearDetector(det_out)
+    pipeline = RearAuditPipeline(
+        config=cfg,
+        detector=mock_det,  # type: ignore[arg-type]
+        enable_hybrid_fallback=False,
+    )
+
+    out_dir = tmp_path / "out"
+    report = pipeline.audit_image(img_path, output_dir=out_dir, session_id="unit_rear")
+
+    assert isinstance(report, RearAuditReport)
+    assert mock_det.calls == 1
+    assert report.total_count == 4
+    assert report.median_diameter_px == pytest.approx(60.0, abs=3.0)
+    assert report.thin_count == 1
+    assert sum(1 for log in report.logs if log.size_flag == "THIN") == 1
+    assert sum(1 for log in report.logs if log.size_flag == "NORMAL") == 3
+    assert all(log.diameter_cm is not None for log in report.logs)
+
+    assert report.annotated_image_path is not None
+    assert Path(report.annotated_image_path).exists()
+    assert report.report_path is not None
+    report_file = Path(report.report_path)
+    assert report_file.exists()
+    parsed = json.loads(report_file.read_text(encoding="utf-8"))
+    assert parsed["total_count"] == 4
+    assert parsed["thin_count"] == 1
+    assert parsed["metadata"]["hybrid_fallback_used"] is False
+
+
+def test_rear_audit_hybrid_fallback_detects_circles_when_primary_empty(tmp_path: Path) -> None:
+    """When primary detector finds 0 logs, Hough/contour fallback finds crisp circular logs."""
+    h, w = 400, 500
+    img = np.full((h, w, 3), 30, dtype=np.uint8)
+    for cx, cy, r in ((120, 180, 35), (250, 180, 35), (380, 180, 35), (250, 300, 18)):
+        cv2.circle(img, (cx, cy), r, (120, 165, 205), -1)
+        cv2.circle(img, (cx, cy), r, (35, 50, 75), 2)
+    img_path = tmp_path / "synthetic_fallback.jpg"
+    assert cv2.imwrite(str(img_path), img)
+
+    cfg = AppConfig()
+    cfg.rear_audit.min_area_px = 400
+    mock_det = _MockRearDetector(DetectionOutput.empty(h, w))
+    pipeline = RearAuditPipeline(
+        config=cfg,
+        detector=mock_det,  # type: ignore[arg-type]
+        enable_hybrid_fallback=True,
+    )
+    report = pipeline.audit_image(img_path, output_dir=tmp_path / "out", session_id="fallback_unit")
+
+    assert report.metadata["hybrid_fallback_used"] is True
+    assert report.total_count >= 3
+    assert report.metadata["detection_method"]["primary"] == 0
+    assert (
+        report.metadata["detection_method"]["hough"]
+        + report.metadata["detection_method"]["contour"]
+    ) == report.total_count
+    assert report.annotated_image_path is not None and Path(report.annotated_image_path).exists()
+
+
+def test_rear_audit_extract_masks_and_export_yolo_seg(tmp_path: Path) -> None:
+    """extract_log_masks and export_yolo_seg_labels return aligned masks and normalized polygons."""
+    h, w = 300, 400
+    img = np.full((h, w, 3), 35, dtype=np.uint8)
+    for cx, cy, r in ((100, 140, 28), (220, 140, 28), (320, 140, 16)):
+        cv2.circle(img, (cx, cy), r, (120, 165, 205), -1)
+        cv2.circle(img, (cx, cy), r, (40, 50, 70), 2)
+
+    # Provide 1 primary mask and let hybrid fallback supply the rest
+    primary_mask = np.zeros((h, w), dtype=bool)
+    canvas = np.zeros((h, w), dtype=np.uint8)
+    cv2.circle(canvas, (100, 140), 28, 1, -1)
+    primary_mask[:] = canvas.astype(bool)
+
+    primary_det = DetectionOutput(
+        masks=primary_mask[None, ...],
+        boxes_xyxy=np.array([[72, 112, 128, 168]], dtype=np.float32),
+        confidences=np.array([0.85], dtype=np.float32),
+        class_ids=np.array([2], dtype=int),
+        class_names=["round log end"],
+        roles=["rear_log_end"],
+    )
+
+    cfg = AppConfig()
+    cfg.rear_audit.min_area_px = 400
+    pipeline = RearAuditPipeline(
+        config=cfg,
+        detector=_MockRearDetector(primary_det),  # type: ignore[arg-type]
+        enable_hybrid_fallback=True,
+    )
+
+    det_masks = pipeline.extract_log_masks(img, class_id=2)
+    assert len(det_masks) >= 2
+    assert det_masks.masks.shape == (len(det_masks), h, w)
+    assert det_masks.masks.dtype == bool
+    assert all(r == "rear_log_end" for r in det_masks.roles)
+    assert all(int(c) == 2 for c in det_masks.class_ids)
+
+    yolo_lines = pipeline.export_yolo_seg_labels(img, class_id=2, num_points=24)
+    assert len(yolo_lines) == len(det_masks)
+    for line in yolo_lines:
+        parts = line.split()
+        assert int(parts[0]) == 2
+        coords = [float(v) for v in parts[1:]]
+        assert len(coords) >= 6 and len(coords) % 2 == 0
+        assert all(0.0 <= v <= 1.0 for v in coords)
+
+
+def test_rear_audit_overlap_wall_suppression_and_custom_mode(tmp_path: Path) -> None:
+    """Overlap sum-radius filter, oversized wall-outlier filter, and custom-mode fallback suppression work."""
+    # 1. Sum-radius overlap check (< 0.80 * (r1 + r2) is rejected, >= 0.80 * (r1 + r2) kept)
+    kept = [
+        _LogCandidate(
+            center_xy=(200.0, 200.0),
+            diameter_px=100.0,
+            circularity=0.9,
+            area_px=7854.0,
+            confidence=0.9,
+            method="hough",
+        )
+    ]
+    overlapping = _LogCandidate(
+        center_xy=(270.0, 200.0),  # dist=70 < 0.80 * (50 + 50) = 80
+        diameter_px=100.0,
+        circularity=0.9,
+        area_px=7854.0,
+        confidence=0.45,
+        method="hough",
+    )
+    adjacent = _LogCandidate(
+        center_xy=(295.0, 200.0),  # dist=95 >= 80
+        diameter_px=100.0,
+        circularity=0.9,
+        area_px=7854.0,
+        confidence=0.45,
+        method="hough",
+    )
+    assert _is_overlapping_candidate(overlapping, kept) is True
+    assert _is_overlapping_candidate(adjacent, kept) is False
+
+    # 2. Oversized edge outlier filter drops weak/wall-outside fallback circles while keeping strong central ones
+    core = [
+        _LogCandidate((200.0 + i * 100.0, 200.0), 200.0, 0.9, 31416.0, 0.45, "hough", ring_support=0.9)
+        for i in range(10)
+    ]
+    wall_outlier = _LogCandidate((1300.0, 200.0), 320.0, 0.9, 80424.0, 0.45, "hough", ring_support=0.8)
+    weak_oversized = _LogCandidate((500.0, 300.0), 310.0, 0.9, 75476.0, 0.45, "hough", ring_support=0.50)
+    valid_big = _LogCandidate((500.0, 350.0), 310.0, 0.9, 75476.0, 0.45, "hough", ring_support=0.85)
+    filtered = RearAuditPipeline._filter_oversized_edge_outliers(
+        core + [wall_outlier, weak_oversized, valid_big]
+    )
+    assert wall_outlier not in filtered
+    assert weak_oversized not in filtered
+    assert valid_big in filtered
+
+    # 3. Custom mode suppresses Hough/contour fallback even when primary returns 0
+    h, w = 300, 400
+    img = np.full((h, w, 3), 30, dtype=np.uint8)
+    cv2.circle(img, (200, 150), 40, (120, 165, 205), -1)
+    cv2.circle(img, (200, 150), 40, (35, 50, 75), 2)
+    img_path = tmp_path / "custom_no_fallback.jpg"
+    assert cv2.imwrite(str(img_path), img)
+
+    cfg = AppConfig()
+    cfg.model.mode = "custom"
+    pipeline = RearAuditPipeline(
+        config=cfg,
+        detector=_MockRearDetector(DetectionOutput.empty(h, w)),  # type: ignore[arg-type]
+        enable_hybrid_fallback=True,
+    )
+    rep = pipeline.audit_image(img_path, output_dir=tmp_path / "out", session_id="custom_mode")
+    assert rep.metadata["hybrid_fallback_used"] is False
+    assert rep.total_count == 0
+
+
+def test_rear_audit_clahe_dark_log_and_floor_pole_detection(tmp_path: Path) -> None:
+    """CLAHE stack pass recovers dark corner logs and floor-pole detector isolates oblique bed poles."""
+    h, w = 480, 560
+    img = np.full((h, w, 3), 25, dtype=np.uint8)
+    # Bright truck-bed floor in lower region below 2-row stack (floor_ref ~ 190 -> dark_thr ~ 82)
+    img[240:465, 40:520] = (175, 185, 195)
+
+    # 5 visible stack logs across 2 rows + 1 dark shadowed inner/bottom log (low contrast)
+    stack_specs = [
+        (140, 120, 38, (120, 165, 205), (35, 50, 75)),
+        (260, 120, 38, (120, 165, 205), (35, 50, 75)),
+        (380, 120, 38, (120, 165, 205), (35, 50, 75)),
+        (140, 200, 38, (120, 165, 205), (35, 50, 75)),
+        (380, 200, 38, (120, 165, 205), (35, 50, 75)),
+        (260, 200, 36, (44, 48, 52), (82, 86, 90)),
+    ]
+    for cx, cy, r, fill, edge in stack_specs:
+        cv2.circle(img, (cx, cy), r, fill, -1)
+        cv2.circle(img, (cx, cy), r, edge, 2)
+
+    # 2 oblique dark poles on the floor (angle ~45 deg, width ~28px -> 0.37 * med_d)
+    cv2.line(img, (120, 290), (200, 390), (38, 42, 46), 28)
+    cv2.line(img, (290, 285), (370, 385), (38, 42, 46), 28)
+
+    img_path = tmp_path / "clahe_and_poles.jpg"
+    assert cv2.imwrite(str(img_path), img)
+
+    cfg = AppConfig()
+    cfg.rear_audit.min_area_px = 400
+    pipeline = RearAuditPipeline(
+        config=cfg,
+        detector=_MockRearDetector(DetectionOutput.empty(h, w)),  # type: ignore[arg-type]
+        enable_hybrid_fallback=True,
+        enable_floor_pole_detection=True,
+    )
+
+    # Direct CLAHE pass test given the 5 bright stack logs enclosing dark log (260, 200)
+    seed_cands = [
+        _LogCandidate((float(cx), float(cy)), float(2 * r), 0.9, math.pi * r * r, 0.45, "hough")
+        for cx, cy, r, _, _ in stack_specs[:5]
+    ]
+    clahe_out = pipeline._augment_with_clahe_stack_pass(img, seed_cands, scale=1.0)
+    assert len(clahe_out) >= 6
+
+    # Full audit detects stack logs + 2 floor poles, while extract_log_masks stays stack-only
+    report = pipeline.audit_image(img_path, output_dir=tmp_path / "out", session_id="clahe_poles")
+    assert report.metadata["floor_poles_count"] == 2
+    assert report.metadata["stack_logs_count"] >= 5
+    assert report.total_count == report.metadata["stack_logs_count"] + 2
+    assert report.metadata["detection_method"]["floor_pole"] == 2
+    assert report.thin_count >= 2
+
+    stack_masks = pipeline.extract_log_masks(img, class_id=2)
+    assert len(stack_masks) == report.metadata["stack_logs_count"]
+
+
+

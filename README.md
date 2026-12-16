@@ -1,0 +1,242 @@
+# Timber Loading CV Prototype
+
+Computer vision prototype and FastAPI service for automated timber truck loading verification, rear-view log stack cross-section auditing, and yard log tag localization.
+
+## Overview & Capabilities
+
+- **Video Loading Counting & Size Classification (`src/video_pipeline.py`)**
+  - Event-triggered state machine (`IDLE -> LOADING -> CLEAR`) tracking `grapple` entries/exits inside a configured truck-bed ROI (`supervision.PolygonZone`) across local video files and live `rtsp://` / `rtsps://` / `http://` / `https://` streams.
+  - Supports three `counting_mode` strategies (`bed_delta`, `grapple_drop`, `hybrid`) to handle both clear bed-top delta counting and sideboard-occluded drops, plus a `cv2.phaseCorrelate` handheld camera-pan guard (`pan_paused_frames`) and oversized-machine/below-ROI filtering.
+  - Measures timber length (`m`) and diameter (`cm`) via `cv2.minAreaRect` + optional perspective homography (`src/geometry.py`), and flags batch outliers (`NORMAL`, `SHORT`, `THIN`, `SHORT_AND_THIN`).
+- **Rear-View Stack & Floor-Pole Audit (`src/rear_audit.py`)**
+  - Loads phone photos upright via EXIF orientation (`load_image_bgr`).
+  - Combines primary `TimberDetector.segment_rear_logs` detections with a localized truck-bed HoughCircles + CLAHE dark-log recovery + circular contour fallback, wall/overlap outlier suppression, and oblique truck-floor pole detection (`floor_poles_count`).
+  - Flags thin cross-sections relative to the batch median (`thin_diameter_ratio`) and exposes stack-only mask/polygon exports (`extract_log_masks`, `export_yolo_seg_labels`) for dataset prelabeling.
+- **Yard Log Tag & Painted-ID Reader (`src/tag_reader.py`)**
+  - Detects bright yellow circular `SUN` tags (`HSV` thresholding + contour/circularity filtering + local `cv2.HoughCircles` refinement), segments parent log end-face bounding boxes, extracts nearby white painted-ID crops, and supports optional lazy OCR (`rapidocr_onnxruntime` or `pytesseract` if installed).
+- **Unified Detector & FastAPI Deployment (`src/detector.py`, `src/api.py`)**
+  - `TimberDetector` supports zero-shot `YOLOWorld` (`yolov8s-worldv2.pt`) + `SAM` (`mobile_sam.pt` / `FastSAM-s.pt` fallback) and one-line swap to custom fine-tuned `YOLOv11s-seg` (`models/best.pt`) on CUDA FP16 or CPU FP32.
+  - Exposes REST endpoints (`GET /health`, `POST /analyze/video`, `POST /analyze/rear-image`, `POST /analyze/stream`) and serves annotated snapshots, videos, and JSON reports under `/outputs`.
+
+## Repository Structure
+
+```text
+timber/
+├── .github/
+│   └── workflows/
+│       └── ci.yml                 # GitHub Actions pytest CI (Python 3.11 + CPU PyTorch)
+├── config/
+│   └── settings.yaml              # Hardware, model prompts, ROI profiles, geometry, and paths
+├── data/
+│   ├── raw/                       # Raw loading videos (.mp4) and yard/rear images (.jpg) [gitignored]
+│   ├── keyframes/                 # Sampled video frames per clip [gitignored]
+│   ├── dataset/                   # Clip/burst-split YOLOv11-seg dataset & data.yaml [gitignored]
+│   └── outputs/
+│       ├── snapshots/             # Annotated snapshots & tag crops [gitignored]
+│       └── reports/               # JSON and Markdown audit/eval reports [gitignored]
+├── models/                        # Custom trained weights (e.g., models/best.pt) [gitignored]
+├── scripts/
+│   ├── extract_keyframes.py       # Sample .mp4/.mov/.avi videos at configurable FPS
+│   ├── prepare_dataset.py         # Build burst/clip-grouped YOLO-seg dataset + optional --prelabel
+│   ├── train_yolo_seg.py          # Fine-tune yolo11s-seg.pt and export models/best.pt
+│   ├── run_prototype.py           # Run rear audit + video loading CLI prototype
+│   ├── run_tag_reader.py          # Run yard yellow SUN tag & painted-ID cropper
+│   └── run_eval.py                # Full-corpus rear, video, and confidence-sweep evaluator
+├── src/
+│   ├── __init__.py
+│   ├── api.py                     # FastAPI service + /outputs static mount
+│   ├── detector.py                # TimberDetector (zero-shot YOLO-World+SAM & custom YOLOv11-seg)
+│   ├── geometry.py                # minAreaRect sizing, homography calibration, vectorized mask IoU
+│   ├── rear_audit.py              # RearAuditPipeline (stack circles, CLAHE recovery, floor poles)
+│   ├── schemas.py                 # Pydantic v2 configs & report models + load_settings
+│   ├── tag_reader.py              # TagReaderPipeline (yellow circular tags + painted-ID crops)
+│   └── video_pipeline.py          # VideoLoadingPipeline (state machine, pan guard, delta/grapple drop)
+├── tests/
+│   ├── conftest.py
+│   ├── test_api.py
+│   ├── test_dataset_and_train.py
+│   ├── test_detector.py
+│   ├── test_docker_consistency.py
+│   ├── test_eval.py
+│   ├── test_geometry.py
+│   ├── test_rear_audit.py
+│   ├── test_schemas.py
+│   ├── test_tag_reader.py
+│   └── test_video_pipeline.py
+├── .dockerignore
+├── .gitattributes
+├── .gitignore
+├── Dockerfile                     # CPU runtime image (python:3.11-slim + uvicorn)
+├── Dockerfile.gpu                 # CUDA 12.4 runtime image (nvidia/cuda:12.4.1-runtime-ubuntu22.04)
+├── docker-compose.yml             # GPU API service mounting ./models, ./config, ./data
+├── pyproject.toml                 # Project metadata, pytest & ruff configuration
+├── requirements.txt               # Python 3.11+ dependencies
+└── README.md
+```
+
+## Quickstart
+
+### 1. Local Python Setup (Python 3.11 / 3.12)
+
+```bash
+python -m venv .venv
+# Windows PowerShell:
+.\.venv\Scripts\Activate.ps1
+# Linux / macOS:
+# source .venv/bin/activate
+
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+Run the unit and integration test suite:
+
+```bash
+pytest -v
+```
+
+Start the FastAPI service locally:
+
+```bash
+uvicorn src.api:app --host 0.0.0.0 --port 8000
+```
+
+Interactive OpenAPI docs are available at `http://127.0.0.1:8000/docs`.
+
+### 2. Docker (CPU)
+
+```bash
+docker build -t timber-cv-api:cpu .
+docker run --rm -p 8000:8000 \
+  -v "$(pwd)/config:/app/config" \
+  -v "$(pwd)/models:/app/models" \
+  -v "$(pwd)/data:/app/data" \
+  timber-cv-api:cpu
+```
+
+### 3. Docker Compose (NVIDIA CUDA GPU / FP16)
+
+`docker-compose.yml` builds `Dockerfile.gpu` (`nvidia/cuda:12.4.1-runtime-ubuntu22.04`, CUDA 12.4 PyTorch), mounts `./models`, `./config`, and `./data`, reserves all host GPUs, and configures a `/health` check:
+
+```bash
+docker compose up --build -d
+```
+
+## CLI Workflows
+
+### Prototype Run (Rear Audit + Video Loading)
+
+```bash
+python scripts/run_prototype.py \
+  --config config/settings.yaml \
+  --rear-image data/raw/20261212_133121.jpg \
+  --video data/raw/20261212_132807.mp4
+```
+
+Key flags:
+- `--all-videos` to process all `.mp4` / `.mov` / `.avi` files in `paths.raw_dir`
+- `--roi-profile` (`landscape_side`, `portrait_side`, `overhead`) and `--max-seconds`
+- `--skip-video`, `--skip-rear`, `--output-dir`
+
+### Keyframe Extraction
+
+Sample `.mp4`, `.mov`, and `.avi` clips at a fixed FPS into `data/keyframes/<video_stem>/frame_000001.jpg`:
+
+```bash
+python scripts/extract_keyframes.py --raw-dir data/raw --out-dir data/keyframes --fps 1.0
+```
+
+Optional cap per video: `--max-frames-per-video N`.
+
+### Dataset Preparation & Draft Prelabeling
+
+Build a `YOLOv11-seg` dataset (`images/{train,val}`, `labels/{train,val}`, `data.yaml` with `0: timber`, `1: grapple`, `2: rear_log_end`, and `dataset_manifest.json`) with burst/session timestamp grouping so near-identical burst shots and frames from the same video never leak across splits:
+
+```bash
+python scripts/prepare_dataset.py --prelabel --skip-occluded
+```
+
+Key flags:
+- `--burst-window-sec` (default `120.0`), `--val-ratio` (default `0.2`), `--seed` (default `42`)
+- `--val-videos` / `--val-raw-images` for explicit validation splits, `--no-raw-images`, `--max-frames-per-clip`
+- `--skip-occluded` with `--min-sharpness` (default `900.0`, 4x4 block median Laplacian variance)
+- `--prelabel-conf` (uses `model.conf_threshold` when omitted), `--timber-prelabel-conf` (default `0.06` in `zero_shot` mode), `--rear-stems`
+
+### Fine-Tuning Custom `YOLOv11s-seg`
+
+After reviewing and refining labels in `data/dataset/` (e.g., via CVAT or Roboflow), train `yolo11s-seg.pt` and export `models/best.pt`:
+
+```bash
+python scripts/train_yolo_seg.py \
+  --data data/dataset/data.yaml \
+  --model yolo11s-seg.pt \
+  --epochs 100 \
+  --imgsz 640 \
+  --batch 16 \
+  --device auto \
+  --output models/best.pt
+```
+
+Additional flags: `--project`, `--name`, `--patience`, `--workers`. Once trained, set `model.mode: custom` in `config/settings.yaml`.
+
+### Yard Log Tag & Painted-ID Reader
+
+Detect yellow circular `SUN` tags, parent log end-face regions, and painted white-ID crops:
+
+```bash
+python scripts/run_tag_reader.py --image data/raw/20261212_133406.jpg
+```
+
+Flags: `--config`, `--image`, `--output-dir`, `--session-id`, `--min-circularity` (default `0.45`).
+
+### Full-Corpus Evaluation
+
+Run rear audits, all raw videos (with automatic upright orientation -> `landscape_side` / `portrait_side` ROI mapping), zero-shot confidence sweep, and dataset summary into `<output-dir>/reports/eval_summary.{json,md}`:
+
+```bash
+python scripts/run_eval.py --output-dir data/outputs/eval
+```
+
+Flags: `--config`, `--roi-profile`, `--videos`, `--rear-images`, `--sweep-images`, `--sweep-confs` (default `0.20 0.10 0.05`), `--dataset-manifest`, `--max-seconds`, `--skip-videos`, `--skip-rear`, `--skip-sweep`.
+
+## FastAPI Endpoints
+
+Static artifacts (annotated snapshots, annotated videos, JSON reports) are mounted at `/outputs` from `config.paths.outputs_dir`.
+
+| Method | Path | Input | Description |
+| --- | --- | --- | --- |
+| `GET` | `/health` | — | Returns `{"status": "ok", "device", "fp16", "mode"}` from the lazy `TimberDetector` singleton |
+| `POST` | `/analyze/video` | Multipart `file` (+ optional query `session_id`) | Runs `VideoLoadingPipeline` and returns `TruckSessionReport` fields with `/outputs/...` URLs + `output_urls` |
+| `POST` | `/analyze/rear-image` | Multipart `file` (+ optional query `session_id`) | Runs `RearAuditPipeline` and returns `RearAuditReport` fields with `/outputs/...` URLs + `output_urls` |
+| `POST` | `/analyze/stream` | JSON `{"rtsp_url", "max_seconds", "roi_profile", "session_id"}` | Validates `rtsp://`/`rtsps://`/`http://`/`https://`, runs `VideoLoadingPipeline`, and returns `/outputs/...` URLs + `output_urls` |
+
+Example stream request:
+
+```bash
+curl -X POST http://127.0.0.1:8000/analyze/stream \
+  -H "Content-Type: application/json" \
+  -d '{"rtsp_url": "rtsp://camera.local/stream1", "max_seconds": 30, "roi_profile": "landscape_side"}'
+```
+
+## Configuration & Calibration
+
+All runtime parameters live in [`config/settings.yaml`](config/settings.yaml) and are validated via `load_settings` in [`src/schemas.py`](src/schemas.py):
+
+- **`model.mode`**: `"zero_shot"` (`yolov8s-worldv2.pt` + `mobile_sam.pt`) or `"custom"` (`models/best.pt`).
+- **`video.counting_mode`**: `"hybrid"` (default; runs `"bed_delta"` first and falls back to `"grapple_drop"` if bed logs are occluded), `"bed_delta"`, or `"grapple_drop"`.
+- **`video.roi_profiles` & `video.active_roi_profile`**: Built-in normalized ROI presets for `landscape_side`, `portrait_side`, and `overhead`, plus fallback `roi_polygon_norm` / explicit pixel `roi_polygon`.
+- **Metric Bed Calibration (`src/geometry.py`)**: Use `calibrate_homography_from_bed_dimensions(src_points, bed_length_m, bed_width_m, pixels_per_meter=200.0)` with four measured truck-bed corner image points to compute `(homography_3x3, rectified_pixel_to_meter)` for `geometry.homography_src_points`, `geometry.homography_dst_points`, and `geometry.pixel_to_meter`.
+
+## Baseline Evaluation Summary
+
+Observed results on the current local CPU (`torch` CPU, `mode=zero_shot`, `conf_threshold=0.20`) evaluation (`data/outputs/eval/reports/eval_summary.md`) and test suite:
+
+- **Automated Tests**: `42` tests passing across `tests/` (`pytest -v`).
+- **Rear-View Stack + Floor-Pole Audit** (`RearAuditPipeline` with CLAHE dark-log recovery & oblique floor-pole pass):
+  - `20261212_133119.jpg`: `51` total (`46` stack, `5` floor poles), `226.31 px` median diameter, `5` thin (`10.38s`)
+  - `20261212_133120.jpg`: `51` total (`47` stack, `4` floor poles), `235.88 px` median diameter, `6` thin (`0.97s`)
+  - `20261212_133121.jpg`: `51` total (`46` stack, `5` floor poles), `246.39 px` median diameter, `10` thin (`0.90s`)
+- **Yard Tag Reader** (`scripts/run_tag_reader.py` on `20261212_133406.jpg`): `10` yellow circular tags detected (`hough_refined_count=10`, `painted_id_crops_count=10`).
+- **Video Loading Evaluation** (`1,188` sampled frames across all `6` raw `.mp4` clips, `counting_mode=hybrid`):
+  - Grapple ROI tracking and state transitions (`1`–`9` `CLEAR` events per clip) with handheld pan guarding (`1`–`26` `pan_paused_frames` on moving handheld clips; `0` on steady `20261212_132318.mp4`).
+  - Zero-shot `yolov8s-worldv2.pt` scored weathered stacked timber logs below `0.20` (`0` bed logs logged across the 6 clips; 9-image sweep yielded `timber` detection on `1/9` frames at `0.10`/`0.05`), motivating fine-tuning `yolo11s-seg.pt` (`model.mode: custom`) on the exported `294`-image (`178` train / `116` val, `1` occluded skipped, `362` draft polygons) dataset in `data/dataset/`.

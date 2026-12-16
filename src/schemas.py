@@ -1,0 +1,185 @@
+"""Pydantic data contracts and configuration loader for the Timber CV prototype."""
+
+from pathlib import Path
+from typing import Any, Literal, Optional
+
+import yaml
+from pydantic import BaseModel, Field
+
+SizeFlag = Literal["NORMAL", "SHORT", "THIN", "SHORT_AND_THIN"]
+
+
+class TimberRecord(BaseModel):
+    """Single detected and measured timber log from a truck loading session."""
+
+    log_id: int
+    drop_timestamp: float
+    length_m: float
+    diameter_cm: float
+    length_px: float
+    diameter_px: float
+    size_flag: SizeFlag
+    confidence: float = 0.0
+    snapshot_path: Optional[str] = None
+
+
+class TruckSessionReport(BaseModel):
+    """Aggregated video loading audit report for a truck session."""
+
+    session_id: str
+    source_file: str
+    total_count: int
+    median_length_m: float
+    median_diameter_cm: float = 0.0
+    smaller_than_batch_count: int
+    logs: list[TimberRecord]
+    snapshot_paths: list[str] = Field(default_factory=list)
+    annotated_video_path: Optional[str] = None
+    report_path: Optional[str] = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class RearLogRecord(BaseModel):
+    """Single detected log cross-section from a rear-view truck stack image."""
+
+    log_id: int
+    center_xy: tuple[float, float]
+    diameter_px: float
+    diameter_cm: Optional[float] = None
+    size_flag: SizeFlag
+    confidence: float = 0.0
+
+
+class RearAuditReport(BaseModel):
+    """Aggregated rear-view cross-section audit report for a loaded truck."""
+
+    session_id: str
+    source_file: str
+    total_count: int
+    median_diameter_px: float
+    thin_count: int
+    logs: list[RearLogRecord]
+    annotated_image_path: Optional[str] = None
+    report_path: Optional[str] = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class HardwareConfig(BaseModel):
+    """Compute device and precision configuration."""
+
+    device: str = "auto"
+    use_fp16: bool = True
+
+
+class ModelConfig(BaseModel):
+    """Detection and segmentation model configuration."""
+
+    mode: Literal["zero_shot", "custom"] = "zero_shot"
+    custom_weights_path: str = "models/best.pt"
+    yolo_world_weights: str = "yolov8s-worldv2.pt"
+    sam_weights: str = "mobile_sam.pt"
+    conf_threshold: float = Field(default=0.20, ge=0.0, le=1.0)
+    iou_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
+    classes: dict[str, list[str]] = Field(
+        default_factory=lambda: {
+            "timber": ["wooden log", "timber", "tree trunk", "log"],
+            "grapple": [
+                "excavator grapple",
+                "crane claw",
+                "grapple claw",
+                "excavator bucket",
+            ],
+            "rear_log_end": [
+                "wooden log cross section",
+                "round log end",
+                "tree stump",
+                "circular wood",
+            ],
+        }
+    )
+
+
+class VideoConfig(BaseModel):
+    """Video loading pipeline and ROI state-machine settings."""
+
+    target_fps: float = Field(default=4.0, gt=0.0)
+    clear_hold_seconds: float = Field(default=1.5, ge=0.0)
+    delta_iou_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
+    min_timber_area_px: int = Field(default=1500, ge=0)
+    save_annotated_video: bool = False
+    counting_mode: Literal["bed_delta", "grapple_drop", "hybrid"] = "hybrid"
+    roi_polygon_norm: list[list[float]] = Field(
+        default_factory=lambda: [[0.0, 0.25], [1.0, 0.25], [1.0, 0.95], [0.0, 0.95]]
+    )
+    roi_polygon: Optional[list[list[float]]] = None
+    active_roi_profile: Optional[str] = None
+    roi_profiles: dict[str, list[list[float]]] = Field(
+        default_factory=lambda: {
+            "landscape_side": [[0.04, 0.42], [0.78, 0.42], [0.78, 0.82], [0.04, 0.82]],
+            "portrait_side": [[0.0, 0.65], [1.0, 0.65], [1.0, 1.0], [0.0, 1.0]],
+            "overhead": [[0.10, 0.15], [0.90, 0.15], [0.90, 0.85], [0.10, 0.85]],
+        }
+    )
+
+
+class GeometryConfig(BaseModel):
+    """Metric conversion, optional homography, and size outlier thresholds."""
+
+    pixel_to_meter: float = Field(default=0.005, gt=0.0)
+    homography_src_points: Optional[list[list[float]]] = None
+    homography_dst_points: Optional[list[list[float]]] = None
+    short_length_ratio: float = Field(default=0.80, gt=0.0, le=1.0)
+    thin_diameter_ratio: float = Field(default=0.75, gt=0.0, le=1.0)
+
+
+class RearAuditConfig(BaseModel):
+    """Rear-view circular log-end filtering and outlier parameters."""
+
+    min_circularity: float = Field(default=0.45, ge=0.0, le=1.0)
+    min_area_px: int = Field(default=400, ge=0)
+    max_area_ratio: float = Field(default=0.15, gt=0.0, le=1.0)
+    thin_diameter_ratio: float = Field(default=0.75, gt=0.0, le=1.0)
+    pixel_to_cm: Optional[float] = Field(default=None, gt=0.0)
+
+
+class PathsConfig(BaseModel):
+    """Workspace input and output directory paths."""
+
+    raw_dir: str = "data/raw"
+    keyframes_dir: str = "data/keyframes"
+    outputs_dir: str = "data/outputs"
+    snapshots_dir: str = "data/outputs/snapshots"
+    reports_dir: str = "data/outputs/reports"
+
+
+class AppConfig(BaseModel):
+    """Root application configuration."""
+
+    hardware: HardwareConfig = Field(default_factory=HardwareConfig)
+    model: ModelConfig = Field(default_factory=ModelConfig)
+    video: VideoConfig = Field(default_factory=VideoConfig)
+    geometry: GeometryConfig = Field(default_factory=GeometryConfig)
+    rear_audit: RearAuditConfig = Field(default_factory=RearAuditConfig)
+    paths: PathsConfig = Field(default_factory=PathsConfig)
+
+
+def load_settings(config_path: str | Path = "config/settings.yaml") -> AppConfig:
+    """Load and validate application configuration from a YAML file.
+
+    Args:
+        config_path: Path to the YAML settings file.
+
+    Returns:
+        Validated ``AppConfig`` instance.
+
+    Raises:
+        FileNotFoundError: If ``config_path`` does not exist.
+    """
+    path = Path(config_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Settings file not found: {path}")
+
+    with path.open("r", encoding="utf-8") as fh:
+        raw_data = yaml.safe_load(fh) or {}
+
+    return AppConfig.model_validate(raw_data)

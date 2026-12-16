@@ -1,0 +1,92 @@
+# Timber Loading CV Prototype Configuration
+
+hardware:
+  device: auto          # "auto", "cuda", or "cpu"
+  use_fp16: true        # Used only when CUDA is active
+
+model:
+  mode: zero_shot       # "zero_shot" (YOLO-World + SAM) or "custom" (YOLOv11s-seg)
+  custom_weights_path: models/best.pt
+  yolo_world_weights: yolov8s-worldv2.pt
+  sam_weights: mobile_sam.pt
+  conf_threshold: 0.20
+  iou_threshold: 0.45
+  classes:
+    timber:
+      - "wooden log"
+      - "timber"
+      - "tree trunk"
+      - "log"
+    grapple:
+      - "excavator grapple"
+      - "crane claw"
+      - "grapple claw"
+      - "excavator bucket"
+    rear_log_end:
+      - "wooden log cross section"
+      - "round log end"
+      - "tree stump"
+      - "circular wood"
+
+video:
+  target_fps: 4.0
+  clear_hold_seconds: 1.5
+  delta_iou_threshold: 0.35
+  min_timber_area_px: 1500
+  save_annotated_video: false
+  counting_mode: hybrid # "bed_delta", "grapple_drop", or "hybrid"
+  # Normalized [x, y] ROI polygon covering the truck bed across both landscape (1920x1080)
+  # and portrait (-90 rotated 1080x1920) yard videos. Note: landscape clips (e.g. 131838)
+  # have ground log piles near y > 0.85, whereas portrait clips (e.g. 132807) have truck-bed
+  # logs in y = 0.60..0.98; tune per camera angle if needed via explicit roi_polygon.
+  roi_polygon_norm:
+    - [0.0, 0.25]
+    - [1.0, 0.25]
+    - [1.0, 0.95]
+    - [0.0, 0.95]
+  roi_polygon: null
+  # Set active_roi_profile to a key in roi_profiles (e.g. "landscape_side" or "portrait_side")
+  # or leave null to use explicit roi_polygon / roi_polygon_norm above.
+  active_roi_profile: null
+  roi_profiles:
+    # Calibrated on landscape yard videos (e.g. 20261212_131838.mp4, 1920x1080):
+    # excludes ground log piles at y > 0.84 and right-side yard stacks at x > 0.80.
+    landscape_side:
+      - [0.04, 0.42]
+      - [0.78, 0.42]
+      - [0.78, 0.82]
+      - [0.04, 0.82]
+    # Calibrated on portrait yard videos (e.g. 20261212_132807.mp4, 1080x1920):
+    # focuses tightly on foreground truck bed (y = 0.65..1.0) and excludes upper yard stacks.
+    portrait_side:
+      - [0.0, 0.65]
+      - [1.0, 0.65]
+      - [1.0, 1.0]
+      - [0.0, 1.0]
+    # Overhead / gantry camera view centered over the truck bed.
+    overhead:
+      - [0.10, 0.15]
+      - [0.90, 0.15]
+      - [0.90, 0.85]
+      - [0.10, 0.85]
+
+geometry:
+  pixel_to_meter: 0.005
+  homography_src_points: null
+  homography_dst_points: null
+  short_length_ratio: 0.80
+  thin_diameter_ratio: 0.75
+
+rear_audit:
+  min_circularity: 0.45
+  min_area_px: 400
+  max_area_ratio: 0.15
+  thin_diameter_ratio: 0.75
+  pixel_to_cm: null
+
+paths:
+  raw_dir: data/raw
+  keyframes_dir: data/keyframes
+  outputs_dir: data/outputs
+  snapshots_dir: data/outputs/snapshots
+  reports_dir: data/outputs/reports
