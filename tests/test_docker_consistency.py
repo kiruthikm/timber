@@ -18,7 +18,7 @@ IMPORT_TO_PIP_PKG = {
 }
 
 LOCAL_MODULES = {"src", "detector", "geometry", "rear_audit", "schemas", "video_pipeline", "tag_reader"}
-OPTIONAL_MODULES = {"rapidocr_onnxruntime", "pytesseract"}
+OPTIONAL_MODULES = {"rapidocr_onnxruntime", "pytesseract"}  # older OCR fallbacks
 
 
 def _parse_req_names(req_path: Path) -> set[str]:

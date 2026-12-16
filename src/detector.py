@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import errno
+import hashlib
 import logging
 from pathlib import Path
 import threading
@@ -98,6 +100,82 @@ class DetectionOutput:
                 "role": np.asarray(self.roles, dtype=object),
             },
         )
+
+
+_OUT_OF_MEMORY_MARKERS = ("not enough memory", "out of memory", "bad alloc", "insufficient memory")
+OUT_OF_MEMORY_MESSAGE = "The computer is out of memory. Close other programs and try again."
+
+
+def is_out_of_memory(exc: Optional[BaseException]) -> bool:
+    """True if ``exc``, or anything that led to it, was a failed memory allocation.
+
+    Libraries often hide the allocation failure behind a later error, such as an
+    ``EOFError`` while CLIP retries reading its weights.
+    """
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, MemoryError):
+            return True
+        if any(marker in str(exc).lower() for marker in _OUT_OF_MEMORY_MARKERS):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+PROMPT_CACHE_DIR = Path(__file__).resolve().parent.parent / "models" / "prompt_cache"
+
+
+def apply_prompts(
+    model: Any,
+    weights_name: str,
+    prompts: list[str],
+    cache_dir: Optional[Path] = None,
+) -> None:
+    """Point an open-vocabulary model at ``prompts``, reusing saved text embeddings.
+
+    Turning words into embeddings needs the CLIP text model, which takes far more
+    memory than detection itself. The result never changes for the same weights
+    and words, so it is computed once and then read from disk.
+    """
+    key = "\n".join([Path(weights_name).name, *prompts])
+    cache_file = (cache_dir or PROMPT_CACHE_DIR) / f"{hashlib.sha1(key.encode()).hexdigest()}.pt"
+    core = getattr(model, "model", None)
+
+    if core is not None and cache_file.is_file():
+        try:
+            features = torch.load(cache_file, map_location="cpu", weights_only=True)
+            # The same three assignments YOLOWorld.set_classes makes, minus CLIP.
+            core.txt_feats = features.to(next(core.parameters()).device)
+            core.model[-1].nc = len(prompts)
+            core.names = list(prompts)
+            model.predictor = None
+            return
+        except Exception as exc:  # pragma: no cover - damaged or incompatible cache
+            logger.warning("Ignoring prompt cache %s: %s", cache_file, exc)
+
+    model.set_classes(prompts)
+    features = getattr(core, "txt_feats", None)
+    if isinstance(features, torch.Tensor):
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(features.detach().cpu(), cache_file)
+        except OSError as exc:  # pragma: no cover - read-only models folder
+            logger.warning("Could not save prompt cache %s: %s", cache_file, exc)
+
+
+DISK_FULL_MESSAGE = "The disk is full. Free some space and try again."
+
+
+def is_disk_full(exc: Optional[BaseException]) -> bool:
+    """True if ``exc``, or anything that led to it, was a write to a full disk."""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
 
 
 def _resolve_weights_path(weights: str) -> str:
@@ -425,6 +503,7 @@ class TimberDetector:
         result: Any,
         boxes_xyxy: np.ndarray,
         keep_indices: list[int],
+        roles: list[str],
     ) -> np.ndarray:
         """Use native segmentation masks if present (custom YOLOv11-seg), else refine with SAM."""
         height, width = frame_bgr.shape[:2]
@@ -440,7 +519,13 @@ class TimberDetector:
                     )
                 return output
 
-        return self._refine_boxes_with_sam(frame_bgr, boxes_xyxy)
+        # A grapple only needs a box to tell whether it is over the truck. Skipping SAM
+        # for it saves about 0.5 GB and most of the time on a CPU.
+        masks = _boxes_to_rectangular_masks(boxes_xyxy, height, width)
+        logs = [idx for idx, role in enumerate(roles) if role != "grapple"]
+        if logs:
+            masks[logs] = self._refine_boxes_with_sam(frame_bgr, boxes_xyxy[logs])
+        return masks
 
     def detect_frame(
         self,
@@ -473,7 +558,9 @@ class TimberDetector:
                     return DetectionOutput.empty(height, width)
                 prompt_tuple = tuple(prompts)
                 if prompt_tuple != self._active_prompts:
-                    self.detector_model.set_classes(prompts)
+                    apply_prompts(
+                        self.detector_model, self.config.model.yolo_world_weights, prompts
+                    )
                     self._active_prompts = prompt_tuple
 
             results = self._predict_detector(frame_bgr, conf=conf_thresh)
@@ -527,6 +614,7 @@ class TimberDetector:
                 result=result,
                 boxes_xyxy=boxes_kept,
                 keep_indices=keep_indices,
+                roles=roles,
             )
 
         return DetectionOutput(

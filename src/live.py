@@ -9,6 +9,13 @@ from typing import Any, Callable, Optional
 import cv2
 import numpy as np
 
+from src.detector import (
+    DISK_FULL_MESSAGE,
+    OUT_OF_MEMORY_MESSAGE,
+    is_disk_full,
+    is_out_of_memory,
+)
+
 logger = logging.getLogger(__name__)
 
 _PREVIEW_MAX_WIDTH = 960
@@ -42,7 +49,12 @@ class LiveSession:
                 report = run(self)
             except Exception as exc:  # surfaced to the page instead of dying silently
                 logger.exception("Live analysis failed")
-                self._update(status="error", error=str(exc))
+                message = str(exc) or type(exc).__name__
+                if is_out_of_memory(exc):
+                    message = OUT_OF_MEMORY_MESSAGE
+                elif is_disk_full(exc):
+                    message = DISK_FULL_MESSAGE
+                self._update(status="error", error=message)
                 return
             self._update(status="done", report=report, count=report["total_count"])
 

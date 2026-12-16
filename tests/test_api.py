@@ -408,3 +408,36 @@ def test_rear_correction_saves_checked_count_and_labels(tmp_path: Path) -> None:
         assert client.post("/corrections/rear", json=outside).status_code == 400
         assert client.post("/corrections/rear", json={**body, "session_id": "none"}).status_code == 404
         assert client.post("/corrections/rear", json={**body, "session_id": "../x"}).status_code == 422
+
+
+def test_low_memory_falls_back_for_rear_and_explains_elsewhere(tmp_path: Path) -> None:
+    """A model that cannot load must not fail the rear count, and other failures say why."""
+
+    class _NoMemoryDetector(_StubApiDetector):
+        def _fail(self):
+            # CLIP surfaces a failed allocation as a later, unrelated error.
+            try:
+                raise RuntimeError("DefaultCPUAllocator: not enough memory")
+            except RuntimeError:
+                raise EOFError
+
+        def segment_rear_logs(self, image_bgr, conf=None):
+            self._fail()
+
+        def detect_frame(self, frame_bgr, target_roles=("timber", "grapple"), conf=None):
+            self._fail()
+
+    app = create_app(config=_build_test_config(tmp_path), detector=_NoMemoryDetector())  # type: ignore[arg-type]
+    jpg = _encode_dummy_jpg_bytes()
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        rear = client.post("/analyze/rear-image", files={"file": ("r.jpg", io.BytesIO(jpg), "image/jpeg")})
+        assert rear.status_code == 200, rear.text
+        assert rear.json()["metadata"]["model_skipped"] is True
+
+        video = client.post(
+            "/analyze/video",
+            files={"file": ("c.mp4", io.BytesIO(_encode_dummy_mp4_bytes(tmp_path)), "video/mp4")},
+        )
+        assert video.status_code in (422, 503)
+        assert "memory" in video.json()["detail"].lower()

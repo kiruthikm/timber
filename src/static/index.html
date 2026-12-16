@@ -195,12 +195,21 @@ onSubmit("rear-form", async () => {
   const methods = data.metadata.detection_method;
   const shapeOnly = methods.total - methods.primary;
   const nodes = [warn("Draft count. Check it on the photo below, then save the checked count.")];
-  if (methods.total > 0 && methods.primary === 0) {
+  const skipped = data.metadata.model_skipped;
+  if (skipped) {
+    nodes.push(warn("The AI model did not run because this computer is low on memory. Every mark comes from "
+      + "shape-finding. Close other programs and upload again to include the model."));
+  } else if (methods.total > 0 && methods.primary === 0) {
     nodes.push(warn(`The AI model found no logs here. All ${methods.total} marks come from shape-finding, `
       + "which also marks round shapes in photos with no timber."));
   }
+  if (data.metadata.looks_like_stack === false) {
+    nodes.unshift(warn("These marks vary widely in size and overlap, which log ends do not. Check that this "
+      + "is a photo of a loaded truck from behind. The count is probably wrong."));
+  }
   nodes.push(
-    rearEditor(data, [stat(methods.primary, "found by AI model"), stat(shapeOnly, "found by shape only")]),
+    rearEditor(data, [stat(skipped ? "not run" : methods.primary, "found by AI model"),
+      stat(shapeOnly, "found by shape only")]),
     el("p", {},
       el("a", {href: data.annotated_image_path, target: "_blank"}, "Open annotated image"), " · ",
       el("a", {href: data.report_path, target: "_blank"}, "Open full report (JSON)")));
@@ -362,11 +371,12 @@ onSubmit("tags-form", async () => {
     const card = el("div", {class: "card"}, el("b", {}, `Tag #${tag.tag_id}`));
     const text = [tag.tag_ocr_text, tag.painted_id_ocr_text].filter(Boolean).join(" · ");
     if (text) card.append(el("div", {}, `Read as: ${text}`));
+    else if (data.metadata.ocr_backend !== "none") card.append(el("div", {class: "hint"}, "Number not read"));
     card.append(el("div", {}, ...[tag.crop_path, tag.painted_id_crop_path].filter(Boolean)
       .map((src) => el("img", {src, alt: `Tag ${tag.tag_id} crop`}))));
     return card;
   });
-  const nodes = [];
+  const nodes = [warn("Check each number against its picture before using it.")];
   if (data.metadata.ocr_backend === "none") {
     nodes.push(warn("Text reading is not installed, so IDs are shown as picture crops only."));
   }
@@ -405,6 +415,10 @@ function render(session) {
       nodes.push(warn("No video frames could be read from this source."));
     } else if (report.metadata.live && !report.metadata.stopped_by_request) {
       nodes.push(warn("The camera stopped sending video. Start the live view again to reconnect."));
+    }
+    if (session.frames > 0 && report.total_count === 0) {
+      nodes.push(warn(`The grapple left the truck area ${report.metadata.clear_events_count} time(s), but no logs `
+        + "were recognised. Counting logs from video needs a trained model."));
     }
     nodes.push(...report.snapshot_paths.map((src) => picture(src, "Counting event")));
     nodes.push(el("p", {}, el("a", {href: report.report_path, target: "_blank"}, "Open full report (JSON)")));

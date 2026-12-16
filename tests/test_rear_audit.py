@@ -15,6 +15,7 @@ from src.detector import DetectionOutput
 from src.rear_audit import (
     RearAuditPipeline,
     _LogCandidate,
+    _looks_like_log_stack,
     _is_overlapping_candidate,
     load_image_bgr,
 )
@@ -320,3 +321,15 @@ def test_rear_audit_clahe_dark_log_and_floor_pole_detection(tmp_path: Path) -> N
 
 
 
+
+
+def test_looks_like_log_stack_flags_uneven_overlapping_circles() -> None:
+    """Evenly sized touching circles pass; widely varying overlapping ones are flagged."""
+
+    def _circle(x: float, y: float, d: float) -> _LogCandidate:
+        return _LogCandidate((x, y), d, 0.9, d * d, 0.4, "hough")
+
+    stack = [_circle(100.0 * i, 0.0, 95.0 + 5 * (i % 3)) for i in range(8)]
+    clutter = [_circle(40.0 * i, 0.0, 40.0 if i % 2 else 200.0) for i in range(8)]
+    assert _looks_like_log_stack(stack) is True
+    assert _looks_like_log_stack(clutter) is False

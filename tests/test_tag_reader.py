@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from scripts import run_tag_reader
-from src.tag_reader import TagReadReport, TagReaderPipeline
+from src.tag_reader import TagReadReport, TagReaderPipeline, read_tag_text
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -77,3 +77,22 @@ def test_tag_reader_real_yard_image_133406(tmp_path: Path) -> None:
     payload = json.loads(rep_path.read_text(encoding="utf-8"))
     assert payload["tagged_log_count"] >= 8
     assert payload["metadata"]["painted_id_crops_count"] >= 8
+
+
+def test_read_tag_text_needs_agreement() -> None:
+    """A tag number is reported only when rotations agree; a split vote reads as nothing."""
+    crop = np.zeros((60, 60, 3), dtype=np.uint8)
+
+    def _reader(numbers: list[str]):
+        replies = iter(numbers)
+        state = {"top": True}
+
+        def _recognize(_line):
+            top, state["top"] = state["top"], not state["top"]
+            return ("SUN", 0.99) if top else (next(replies, ""), 0.99)
+
+        return _recognize
+
+    assert read_tag_text(crop, _reader(["643", "643", "643"]), "SUN") == "SUN 643"
+    assert read_tag_text(crop, _reader(["643"]), "SUN") is None
+    assert read_tag_text(crop, _reader(["643", "643", "648", "648"]), "SUN") is None

@@ -14,7 +14,7 @@ Computer vision prototype and FastAPI service for automated timber truck loading
   - Floor logs are included in the total but are not sized or flagged; `confidence` is reported only for model detections.
   - Flags thin stack cross-sections relative to the stack median (`thin_diameter_ratio`) and exposes stack-only mask/polygon exports (`extract_log_masks`, `export_yolo_seg_labels`) for dataset prelabeling.
 - **Yard Log Tag & Painted-ID Reader (`src/tag_reader.py`)**
-  - Detects bright yellow circular `SUN` tags (`HSV` thresholding + contour/circularity filtering + local `cv2.HoughCircles` refinement), segments parent log end-face bounding boxes, extracts nearby white painted-ID crops, and supports optional lazy OCR (`rapidocr_onnxruntime` or `pytesseract` if installed).
+  - Detects bright yellow circular `SUN` tags (`HSV` thresholding + contour/circularity filtering + local `cv2.HoughCircles` refinement), segments parent log end-face bounding boxes, extracts nearby white painted-ID crops, and reads the tag number with `rapidocr` at any rotation. A number is reported only when several rotations agree; otherwise it is left blank. The `SUN` prefix is configurable (`tag_prefix`). Painted IDs are returned as crops only (`rapidocr_onnxruntime` or `pytesseract` are still used if `rapidocr` is absent).
 - **Unified Detector & FastAPI Deployment (`src/detector.py`, `src/api.py`)**
   - `TimberDetector` supports zero-shot `YOLOWorld` (`yolov8s-worldv2.pt`) + `SAM` (`mobile_sam.pt` / `FastSAM-s.pt` fallback) and one-line swap to custom fine-tuned `YOLOv11s-seg` (`models/best.pt`) on CUDA FP16 or CPU FP32.
   - Exposes REST endpoints (`GET /health`, `POST /analyze/video`, `POST /analyze/rear-image`, `POST /analyze/stream`) and serves annotated snapshots, videos, and JSON reports under `/outputs`.
@@ -88,7 +88,12 @@ python -m venv .venv
 
 python -m pip install --upgrade pip
 pip install -r requirements.txt
+python scripts/build_prompt_cache.py   # once, while online
 ```
+
+`build_prompt_cache.py` saves the zero-shot text embeddings to `models/prompt_cache/`. The app then never loads the CLIP text model, which needs about 1 GB more memory than detection itself. Without the cache it is built on first use.
+
+The environment and weights need about 3 GB of disk. Keep free space on the system drive too: uploads pass through the temp folder, and Windows needs room there to extend memory. Videos peak at about 1.5 GB of memory on CPU.
 
 Run the unit and integration test suite:
 
@@ -110,6 +115,8 @@ Open `http://127.0.0.1:8000/` to upload a rear stack photo, a yard tag photo, or
 
 - Run `uvicorn src.api:app --host 127.0.0.1 --port 8000`. There is no login, so do not expose it to a network.
 - Model weights download on first use. Run each tab once while online before an offline demo.
+- A rear photo whose marks vary widely in size and overlap is flagged as probably not a log stack. The count is unchanged; this is a rule of thumb from one truck.
+- If the model cannot load for lack of memory, the rear count continues with circle-finding and says so.
 - One video or live analysis runs at a time. A live view analyzes the newest frame (up to `video.target_fps`) and does not reconnect if the camera drops.
 - Counts are drafts. Rear results say when every mark came from circle-finding and none from the model.
 - Correct a rear result on the photo: click a mark to remove it, click or drag to add one, then **Save checked count**. The record goes to `data/outputs/corrections/<session>.json`.
@@ -250,12 +257,12 @@ All runtime parameters live in [`config/settings.yaml`](config/settings.yaml) an
 
 Observed results on the current local CPU (`torch` CPU, `mode=zero_shot`, `conf_threshold=0.20`) evaluation (`data/outputs/eval/reports/eval_summary.md`) and test suite:
 
-- **Automated Tests**: `42` tests passing across `tests/` (`pytest -v`).
+- **Automated Tests**: `49` tests passing across `tests/` (`pytest -v`).
 - **Rear-View Stack + Floor-Pole Audit** (`RearAuditPipeline` with CLAHE dark-log recovery & oblique floor-pole pass):
   - `20261212_133119.jpg`: `51` total (`46` stack, `5` floor marks), `239.70 px` stack median, `0` thin
   - `20261212_133120.jpg`: `51` total (`47` stack, `4` floor marks), `236.83 px` stack median, `2` thin
   - `20261212_133121.jpg`: `51` total (`46` stack, `5` floor marks), `247.19 px` stack median, `5` thin
-- **Yard Tag Reader** (`scripts/run_tag_reader.py` on `20261212_133406.jpg`): `10` yellow circular tags detected (`hough_refined_count=10`, `painted_id_crops_count=10`).
+- **Yard Tag Reader** (`scripts/run_tag_reader.py` on `20261212_133406.jpg`): `10` of `10` yellow circular tags detected and all `10` numbers read correctly; `9` painted-ID crops.
 - **Video Loading Evaluation** (`1,188` sampled frames across all `6` raw `.mp4` clips, `counting_mode=hybrid`):
   - Grapple ROI tracking and state transitions (`1`–`9` `CLEAR` events per clip) with handheld pan guarding (`1`–`26` `pan_paused_frames` on moving handheld clips; `0` on steady `20261212_132318.mp4`).
   - Zero-shot `yolov8s-worldv2.pt` scored weathered stacked timber logs below `0.20` (`0` bed logs logged across the 6 clips; 9-image sweep yielded `timber` detection on `1/9` frames at `0.10`/`0.05`), motivating fine-tuning `yolo11s-seg.pt` (`model.mode: custom`) on the exported `294`-image (`178` train / `116` val, `1` occluded skipped, `362` draft polygons) dataset in `data/dataset/`.

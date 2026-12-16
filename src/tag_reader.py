@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import math
 from pathlib import Path
 import re
@@ -32,6 +33,8 @@ except ImportError:  # pragma: no cover - supports running with src/ on sys.path
     from schemas import AppConfig
 
 FitMethod = Literal["contour", "hough+contour"]
+
+logger = logging.getLogger(__name__)
 
 
 class TagRecord(BaseModel):
@@ -99,19 +102,58 @@ def _clamp_box(
     return cx1, cy1, cx2, cy2
 
 
+def read_tag_text(crop_bgr: np.ndarray, recognize: Any, prefix: str) -> Optional[str]:
+    """Read a round two-line tag (``prefix`` over a number) lying at any angle.
+
+    ``recognize(line_bgr)`` returns ``(text, score)`` for one line of text. Every
+    rotation that shows the prefix upright votes for the number below it. Returns
+    None unless one number clearly wins, so an unclear tag is never guessed.
+    """
+    size = 200
+    square = cv2.resize(crop_bgr, (size, size), interpolation=cv2.INTER_CUBIC)
+    votes: dict[str, float] = {}
+    for angle in range(0, 360, 10):
+        matrix = cv2.getRotationMatrix2D((size / 2, size / 2), angle, 1.0)
+        turned = cv2.warpAffine(square, matrix, (size, size), borderMode=cv2.BORDER_REPLICATE)
+        top, top_score = recognize(turned[22:102, 20:180])
+        if re.sub(r"\W", "", top).upper() != prefix or top_score < 0.8:
+            continue
+        bottom, bottom_score = recognize(turned[98:178, 20:180])
+        match = re.fullmatch(r"\W*(\d{2,6})\W*", bottom)
+        if match and bottom_score >= 0.8:
+            number = match.group(1)
+            votes[number] = votes.get(number, 0.0) + min(top_score, bottom_score)
+
+    ranked = sorted(votes.items(), key=lambda item: item[1], reverse=True)
+    # At least two rotations must agree, and clearly more than for any other number.
+    if not ranked or ranked[0][1] < 1.5 or (len(ranked) > 1 and ranked[0][1] < 2 * ranked[1][1]):
+        return None
+    return f"{prefix} {ranked[0][0]}"
+
+
 class _OptionalOcrBackend:
-    """Lazy optional OCR wrapper supporting rapidocr_onnxruntime or pytesseract."""
+    """Lazy optional OCR wrapper: rapidocr, rapidocr_onnxruntime or pytesseract."""
 
     def __init__(self) -> None:
         self.backend_name: str = "none"
         self._rapidocr: Any = None
         self._pytesseract: Any = None
+        self._line_reader: Any = None
         self._initialized = False
 
     def _ensure_init(self) -> None:
         if self._initialized:
             return
         self._initialized = True
+        try:
+            from rapidocr import RapidOCR as LineReader  # type: ignore
+
+            self._line_reader = LineReader(params={"Global.log_level": "error"})
+            self.backend_name = "rapidocr"
+            return
+        except Exception:
+            pass
+
         try:
             from rapidocr_onnxruntime import RapidOCR  # type: ignore
 
@@ -128,6 +170,29 @@ class _OptionalOcrBackend:
             self.backend_name = "pytesseract"
         except Exception:
             self.backend_name = "none"
+
+    def _recognize_line(self, line_bgr: np.ndarray) -> tuple[str, float]:
+        result = self._line_reader(line_bgr, use_det=False, use_cls=False, use_rec=True)
+        texts = getattr(result, "txts", None) or [""]
+        scores = getattr(result, "scores", None) or [0.0]
+        return str(texts[0]), float(scores[0])
+
+    def read_tag(self, image_bgr: np.ndarray, cx: float, cy: float, diameter: float, prefix: str) -> Optional[str]:
+        """Read the number on a detected tag, or None if it cannot be read reliably."""
+        self._ensure_init()
+        radius = 0.5 * diameter
+        height, width = image_bgr.shape[:2]
+        x1, y1, x2, y2 = _clamp_box(
+            int(cx - radius), int(cy - radius), int(cx + radius), int(cy + radius), width, height
+        )
+        face = image_bgr[y1:y2, x1:x2]
+        if self._line_reader is None:
+            return self.read_text(face)
+        try:
+            return read_tag_text(face, self._recognize_line, prefix)
+        except Exception as exc:  # reading is a bonus; the tag crop is still returned
+            logger.warning("Tag reading failed: %s", exc)
+            return None
 
     def read_text(self, crop_bgr: np.ndarray) -> Optional[str]:
         """Attempt OCR on a BGR crop if an optional OCR backend is available."""
@@ -149,6 +214,32 @@ class _OptionalOcrBackend:
         return None
 
 
+def _drop_shared_painted_ids(records: list[TagRecord]) -> None:
+    """Give a painted ID found next to two tags only to the nearer one."""
+
+    def _distance(rec: TagRecord) -> float:
+        x1, y1, x2, y2 = rec.painted_id_bbox_xyxy  # type: ignore[misc]
+        return math.hypot(0.5 * (x1 + x2) - rec.center_xy[0], 0.5 * (y1 + y2) - rec.center_xy[1])
+
+    kept: list[TagRecord] = []
+    for rec in sorted((r for r in records if r.painted_id_bbox_xyxy is not None), key=_distance):
+        ax1, ay1, ax2, ay2 = rec.painted_id_bbox_xyxy  # type: ignore[misc]
+        shared = False
+        for other in kept:
+            bx1, by1, bx2, by2 = other.painted_id_bbox_xyxy  # type: ignore[misc]
+            overlap = max(0, min(ax2, bx2) - max(ax1, bx1)) * max(0, min(ay2, by2) - max(ay1, by1))
+            smaller = min((ax2 - ax1) * (ay2 - ay1), (bx2 - bx1) * (by2 - by1))
+            shared = shared or overlap > 0.5 * smaller
+        if not shared:
+            kept.append(rec)
+            continue
+        if rec.painted_id_crop_path:
+            Path(rec.painted_id_crop_path).unlink(missing_ok=True)
+        rec.painted_id_bbox_xyxy = None
+        rec.painted_id_crop_path = None
+        rec.painted_id_ocr_text = None
+
+
 class TagReaderPipeline:
     """Detect bright yellow circular yard log tags, parent log end-faces, and painted IDs."""
 
@@ -165,6 +256,7 @@ class TagReaderPipeline:
         max_diameter_ratio: float = 0.14,
         max_outer_yellow_ratio: float = 0.45,
         min_area_px: int = 250,
+        tag_prefix: str = "SUN",
     ) -> None:
         self.config = config
         self.hsv_lower = np.asarray(hsv_lower, dtype=np.uint8)
@@ -177,6 +269,7 @@ class TagReaderPipeline:
         self.max_diameter_ratio = float(max_diameter_ratio)
         self.max_outer_yellow_ratio = float(max_outer_yellow_ratio)
         self.min_area_px = int(min_area_px)
+        self.tag_prefix = tag_prefix
         self._ocr = _OptionalOcrBackend()
 
     def _resolve_output_dirs(
@@ -587,6 +680,7 @@ class TagReaderPipeline:
         )
 
         candidates = self.detect_tags(image_bgr)
+        self._ocr._ensure_init()  # so a photo with no tags still reports the real backend
         records: list[TagRecord] = []
 
         for idx, cand in enumerate(candidates, start=1):
@@ -599,7 +693,7 @@ class TagReaderPipeline:
             tag_crop = image_bgr[ty1:ty2, tx1:tx2]
             tag_crop_path = crops_dir / f"tag_{idx:02d}.jpg"
             cv2.imwrite(str(tag_crop_path), tag_crop)
-            tag_ocr = self._ocr.read_text(tag_crop)
+            tag_ocr = self._ocr.read_tag(image_bgr, cx, cy, tag_d, self.tag_prefix)
 
             parent_box, painted_box = self._estimate_parent_and_painted_id(
                 image_bgr=image_bgr,
@@ -619,7 +713,9 @@ class TagReaderPipeline:
                 painted_crop = image_bgr[wy1:wy2, wx1:wx2]
                 painted_crop_path = crops_dir / f"tag_{idx:02d}_painted_id.jpg"
                 cv2.imwrite(str(painted_crop_path), painted_crop)
-                painted_ocr = self._ocr.read_text(painted_crop)
+                # Chalk digits lie at any angle with no known layout; rapidocr misreads them.
+                if self._ocr._line_reader is None:
+                    painted_ocr = self._ocr.read_text(painted_crop)
 
             records.append(
                 TagRecord(
@@ -638,6 +734,8 @@ class TagReaderPipeline:
                     painted_id_ocr_text=painted_ocr,
                 )
             )
+
+        _drop_shared_painted_ids(records)
 
         annotated = self._draw_annotations(
             image_bgr=image_bgr,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import math
 import re
 from pathlib import Path
@@ -13,11 +14,13 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from src.detector import DetectionOutput, TimberDetector
+from src.detector import DetectionOutput, TimberDetector, is_out_of_memory
 from src.geometry import classify_batch_sizes, estimate_circle_diameter_px
 from src.schemas import AppConfig, RearAuditReport, RearLogRecord, SizeFlag
 
 DetectionMethod = Literal["primary", "hough", "contour", "floor_pole"]
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -125,6 +128,24 @@ def _is_overlapping_candidate(
     return False
 
 
+def _looks_like_log_stack(candidates: list[_LogCandidate]) -> bool:
+    """False when circles vary widely in size and overlap, which real log ends do not.
+
+    A rule of thumb for a warning only; it never changes the count. On the sample
+    truck the size spread is 0.15-0.18 and on non-stack photos 0.29-0.71.
+    """
+    if len(candidates) < 5:
+        return True
+    diameters = np.array([c.diameter_px for c in candidates])
+    centers = np.array([c.center_xy for c in candidates])
+    gaps = np.hypot(*(centers[:, None, :] - centers[None, :, :]).transpose(2, 0, 1))
+    gaps -= 0.5 * (diameters[:, None] + diameters[None, :])
+    np.fill_diagonal(gaps, np.inf)
+    overlapping = float(np.median(gaps.min(axis=1))) < -0.08 * float(np.median(diameters))
+    uneven = float(diameters.std() / diameters.mean()) > 0.23
+    return not (uneven and overlapping)
+
+
 def _sanitize_session_id(raw_id: str) -> str:
     """Normalize session identifier to safe filename characters."""
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_id).strip("_")
@@ -160,6 +181,7 @@ class RearAuditPipeline:
         self.enable_hybrid_fallback = enable_hybrid_fallback
         self.min_primary_detections = max(1, int(min_primary_detections))
         self.enable_floor_pole_detection = enable_floor_pole_detection
+        self.model_skipped = False  # set when the model could not run on the last image
 
     @property
     def detector(self) -> TimberDetector:
@@ -936,7 +958,17 @@ class RearAuditPipeline:
             raise ValueError("Invalid input image: expected non-empty BGR numpy array.")
 
         height, width = image_bgr.shape[:2]
-        detections = self.detector.segment_rear_logs(image_bgr)
+        self.model_skipped = False
+        try:
+            detections = self.detector.segment_rear_logs(image_bgr)
+        except Exception as exc:
+            # Shape-finding can still give a draft count. A custom model has no such backup.
+            can_fall_back = self.enable_hybrid_fallback and self.config.model.mode != "custom"
+            if not (can_fall_back and is_out_of_memory(exc)):
+                raise
+            logger.warning("Model skipped, not enough memory: %s", exc)
+            self.model_skipped = True
+            detections = DetectionOutput.empty(height, width)
         primary_candidates, primary_raw_count = self._extract_primary_candidates(
             detections, (height, width)
         )
@@ -1162,6 +1194,10 @@ class RearAuditPipeline:
                 "image_width": width,
                 "image_height": height,
                 "model_mode": self.config.model.mode,
+                "model_skipped": self.model_skipped,
+                "looks_like_stack": (
+                    primary_filtered_count > 0 or _looks_like_log_stack(stack_candidates)
+                ),
                 "primary_raw_count": primary_raw_count,
                 "primary_filtered_count": primary_filtered_count,
                 "hybrid_fallback_used": fallback_used,

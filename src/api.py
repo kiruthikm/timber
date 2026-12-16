@@ -15,12 +15,18 @@ from uuid import uuid4
 import cv2
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from src.corrections import RearCorrection, save_rear_correction, source_image_path
-from src.detector import TimberDetector
+from src.detector import (
+    DISK_FULL_MESSAGE,
+    OUT_OF_MEMORY_MESSAGE,
+    TimberDetector,
+    is_disk_full,
+    is_out_of_memory,
+)
 from src.live import LiveSession
 from src.rear_audit import RearAuditPipeline, load_image_bgr
 from src.schemas import AppConfig, RearAuditReport, TruckSessionReport, load_settings
@@ -258,6 +264,15 @@ def create_app(
         name="outputs",
     )
 
+    @fastapi_app.exception_handler(Exception)
+    async def explain_failure(_request: Any, exc: Exception) -> JSONResponse:
+        """Give the page a reason instead of a bare 500; the traceback is still logged."""
+        if is_out_of_memory(exc):
+            return JSONResponse({"detail": OUT_OF_MEMORY_MESSAGE}, status_code=503)
+        if is_disk_full(exc):
+            return JSONResponse({"detail": DISK_FULL_MESSAGE}, status_code=507)
+        return JSONResponse({"detail": "Server error. See the server log."}, status_code=500)
+
     @fastapi_app.get("/health")
     def health() -> dict[str, Any]:
         """Report service readiness and active detector hardware/model configuration."""
@@ -309,7 +324,12 @@ def create_app(
         """Run circular log-end counting and thin-log auditing on a rear-view image."""
         cfg = get_config(fastapi_app)
         outputs_root = _resolve_outputs_dir(cfg)
-        det = get_detector(fastapi_app)
+        try:
+            det = get_detector(fastapi_app)
+        except Exception as exc:
+            if not is_out_of_memory(exc):
+                raise
+            det = None  # the pipeline retries, then falls back to shape-finding
         safe_name = _sanitize_filename(file.filename, "upload_rear.jpg")
         resolved_session = session_id or f"{Path(safe_name).stem}_{uuid4().hex[:8]}"
 
@@ -333,7 +353,10 @@ def create_app(
             # Keep the upright, unmarked photo so the page can be corrected by hand.
             source_path = source_image_path(outputs_root, report.session_id)
             source_path.parent.mkdir(parents=True, exist_ok=True)
-            cv2.imwrite(str(source_path), load_image_bgr(upload_path))
+            if not cv2.imwrite(str(source_path), load_image_bgr(upload_path)):
+                raise HTTPException(
+                    status_code=507, detail="Could not save the photo. Check free disk space."
+                )
 
         payload = _serialize_rear_report(report, outputs_root, safe_name)
         payload["source_image_url"] = _to_output_url(str(source_path), outputs_root)
