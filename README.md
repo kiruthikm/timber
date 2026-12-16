@@ -115,7 +115,7 @@ Open `http://127.0.0.1:8000/` to upload a rear stack photo, a yard tag photo, or
 
 - Run `uvicorn src.api:app --host 127.0.0.1 --port 8000`. There is no login, so do not expose it to a network.
 - Model weights download on first use. Run each tab once while online before an offline demo.
-- A rear photo whose marks vary widely in size and overlap is flagged as probably not a log stack. The count is unchanged; this is a rule of thumb from one truck.
+- A rear photo whose marks vary widely in size and overlap is treated as not a log stack: no count is shown, with a button to count it anyway (`force=true` on the API). This is a rule of thumb from one truck and does not catch every non-stack photo.
 - If the model cannot load for lack of memory, the rear count continues with circle-finding and says so.
 - One video or live analysis runs at a time. A live view analyzes the newest frame (up to `video.target_fps`) and does not reconnect if the camera drops.
 - Counts are drafts. Rear results say when every mark came from circle-finding and none from the model.
@@ -226,7 +226,7 @@ Static artifacts (annotated snapshots, annotated videos, JSON reports) are mount
 | --- | --- | --- | --- |
 | `GET` | `/health` | — | Returns `{"status": "ok", "device", "fp16", "mode"}` from the lazy `TimberDetector` singleton |
 | `POST` | `/analyze/video` | Multipart `file` (+ optional query `session_id`) | Runs `VideoLoadingPipeline` and returns `TruckSessionReport` fields with `/outputs/...` URLs + `output_urls` |
-| `POST` | `/analyze/rear-image` | Multipart `file` (+ optional query `session_id`) | Runs `RearAuditPipeline` and returns `RearAuditReport` fields with `/outputs/...` URLs + `output_urls` |
+| `POST` | `/analyze/rear-image` | Multipart `file` (+ optional query `session_id`, `force`) | Runs `RearAuditPipeline` and returns `RearAuditReport` fields with `/outputs/...` URLs + `output_urls` |
 | `POST` | `/analyze/stream` | JSON `{"rtsp_url", "max_seconds", "roi_profile", "session_id"}` | Validates `rtsp://`/`rtsps://`/`http://`/`https://`, runs `VideoLoadingPipeline`, and returns `/outputs/...` URLs + `output_urls` |
 | `GET` | `/` | — | Demo page |
 | `POST` | `/corrections/rear` | JSON `{"session_id", "marks", "removed_log_ids"}` | Saves a hand-checked rear count and, when complete, training labels |
@@ -257,7 +257,7 @@ All runtime parameters live in [`config/settings.yaml`](config/settings.yaml) an
 
 Observed results on the current local CPU (`torch` CPU, `mode=zero_shot`, `conf_threshold=0.20`) evaluation (`data/outputs/eval/reports/eval_summary.md`) and test suite:
 
-- **Automated Tests**: `49` tests passing across `tests/` (`pytest -v`).
+- **Automated Tests**: `50` tests passing across `tests/` (`pytest -v`).
 - **Rear-View Stack + Floor-Pole Audit** (`RearAuditPipeline` with CLAHE dark-log recovery & oblique floor-pole pass):
   - `20261212_133119.jpg`: `51` total (`46` stack, `5` floor marks), `239.70 px` stack median, `0` thin
   - `20261212_133120.jpg`: `51` total (`47` stack, `4` floor marks), `236.83 px` stack median, `2` thin

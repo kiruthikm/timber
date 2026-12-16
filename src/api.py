@@ -320,6 +320,7 @@ def create_app(
     async def analyze_rear_image(
         file: UploadFile = File(...),
         session_id: Optional[str] = Query(default=None),
+        force: bool = Query(default=False),
     ) -> dict[str, Any]:
         """Run circular log-end counting and thin-log auditing on a rear-view image."""
         cfg = get_config(fastapi_app)
@@ -344,6 +345,7 @@ def create_app(
                     upload_path,
                     outputs_root,
                     resolved_session,
+                    force,
                 )
             except (FileNotFoundError, ValueError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -189,9 +189,13 @@ document.querySelectorAll("nav button").forEach((button) => {
   });
 });
 
-onSubmit("rear-form", async () => {
+async function countRear(force) {
   $("rear-result").replaceChildren();
-  const data = await api("/analyze/rear-image", {method: "POST", body: fileBody("rear-file")});
+  const data = await api(`/analyze/rear-image?force=${force}`, {method: "POST", body: fileBody("rear-file")});
+  if (data.metadata.stack_rejected) {
+    showNoStack(data);
+    return;
+  }
   const methods = data.metadata.detection_method;
   const shapeOnly = methods.total - methods.primary;
   const nodes = [warn("Draft count. Check it on the photo below, then save the checked count.")];
@@ -214,7 +218,27 @@ onSubmit("rear-form", async () => {
       el("a", {href: data.annotated_image_path, target: "_blank"}, "Open annotated image"), " · ",
       el("a", {href: data.report_path, target: "_blank"}, "Open full report (JSON)")));
   $("rear-result").replaceChildren(...nodes);
-});
+}
+
+onSubmit("rear-form", () => countRear(false));
+$("rear-file").addEventListener("change", () => $("rear-result").replaceChildren());
+
+// No count is shown for a photo that does not look like a stack, unless the user insists.
+function showNoStack(data) {
+  const again = el("button", {type: "button"}, "This is a log stack, count it anyway");
+  again.addEventListener("click", async () => {
+    again.disabled = true;
+    again.textContent = "Working…";
+    showError($("rear-form"), "");
+    try { await countRear(true); }
+    catch (error) { showError($("rear-form"), error.message); }
+  });
+  $("rear-result").replaceChildren(
+    warn("No log stack found in this photo, so there is no count. Upload a photo of the loaded truck "
+      + "from behind, with the cut ends facing the camera."),
+    el("p", {}, again),
+    picture(data.source_image_url, "Uploaded photo"));
+}
 
 function svgEl(tag, attrs = {}, ...children) {
   const node = document.createElementNS("http://www.w3.org/2000/svg", tag);

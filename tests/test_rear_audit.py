@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import cv2
 import numpy as np
@@ -333,3 +334,24 @@ def test_looks_like_log_stack_flags_uneven_overlapping_circles() -> None:
     clutter = [_circle(40.0 * i, 0.0, 40.0 if i % 2 else 200.0) for i in range(8)]
     assert _looks_like_log_stack(stack) is True
     assert _looks_like_log_stack(clutter) is False
+
+
+def test_audit_image_reports_no_logs_when_marks_are_not_a_stack(tmp_path: Path, monkeypatch) -> None:
+    """A photo that fails the stack check has no count unless the caller insists."""
+    pipeline = RearAuditPipeline(config=AppConfig(), detector=MagicMock())
+    clutter = [
+        _LogCandidate((100.0 + 40 * i, 200.0), 40.0 if i % 2 else 200.0, 0.9, 5000.0, 0.45, "hough")
+        for i in range(8)
+    ]
+    monkeypatch.setattr(pipeline, "_detect_ordered_candidates", lambda image: (clutter, 0, 0, True))
+    photo = tmp_path / "yard.jpg"
+    cv2.imwrite(str(photo), np.zeros((480, 640, 3), dtype=np.uint8))
+
+    rejected = pipeline.audit_image(photo, output_dir=tmp_path / "out")
+    assert rejected.metadata["stack_rejected"] is True
+    assert (rejected.total_count, rejected.logs) == (0, [])
+
+    forced = pipeline.audit_image(photo, output_dir=tmp_path / "out", allow_non_stack=True)
+    assert forced.metadata["stack_rejected"] is False
+    assert forced.metadata["looks_like_stack"] is False
+    assert forced.total_count == 8

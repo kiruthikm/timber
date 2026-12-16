@@ -131,8 +131,8 @@ def _is_overlapping_candidate(
 def _looks_like_log_stack(candidates: list[_LogCandidate]) -> bool:
     """False when circles vary widely in size and overlap, which real log ends do not.
 
-    A rule of thumb for a warning only; it never changes the count. On the sample
-    truck the size spread is 0.15-0.18 and on non-stack photos 0.29-0.71.
+    A rule of thumb that does not catch every non-stack photo. On the sample truck
+    the size spread is 0.15-0.18 and on rejected non-stack photos 0.29-0.71.
     """
     if len(candidates) < 5:
         return True
@@ -844,6 +844,7 @@ class RearAuditPipeline:
         thin_count: int,
         session_id: str,
         method_counts: dict[str, int],
+        stack_rejected: bool = False,
     ) -> np.ndarray:
         """Render numbered log circles/floor-pole boxes, size labels, and summary banner."""
         canvas = image_bgr.copy()
@@ -913,6 +914,8 @@ class RearAuditPipeline:
             f"Det: P={method_counts['primary']} H={method_counts['hough']} "
             f"C={method_counts['contour']} Pole={method_counts['floor_pole']}"
         )
+        if stack_rejected:
+            banner_text = f"Rear Audit [{session_id}] | No log stack found in this photo"
         banner_scale = min(0.85 * scale, (width - 24) / max(1.0, len(banner_text) * 11.5))
         banner_scale = max(0.38, banner_scale)
         banner_thickness = max(1, int(round(1.8 * scale)))
@@ -1099,6 +1102,7 @@ class RearAuditPipeline:
         image_path: str | Path,
         output_dir: Optional[str | Path] = None,
         session_id: Optional[str] = None,
+        allow_non_stack: bool = False,
     ) -> RearAuditReport:
         """Run rear-view circular log-end audit on an image and persist snapshot/report.
 
@@ -1107,6 +1111,8 @@ class RearAuditPipeline:
             output_dir: Optional root directory overriding ``config.paths`` for
                 ``snapshots/`` and ``reports/``.
             session_id: Optional session identifier used in output filenames.
+            allow_non_stack: Keep the marks even when they do not look like a
+                log stack. By default such a photo is reported with no logs.
 
         Returns:
             Populated ``RearAuditReport`` containing measurements and output paths.
@@ -1126,6 +1132,10 @@ class RearAuditPipeline:
             primary_filtered_count,
             fallback_used,
         ) = self._detect_ordered_candidates(image_bgr)
+        looks_like_stack = primary_filtered_count > 0 or _looks_like_log_stack(stack_candidates)
+        stack_rejected = not (looks_like_stack or allow_non_stack)
+        if stack_rejected:
+            stack_candidates = []
         floor_poles = self._detect_floor_poles(image_bgr, stack_candidates)
         floor_poles_ordered = sorted(floor_poles, key=lambda c: c.center_xy[0])
         ordered_candidates = stack_candidates + floor_poles_ordered
@@ -1174,6 +1184,7 @@ class RearAuditPipeline:
             thin_count=thin_count,
             session_id=resolved_session,
             method_counts=method_counts,
+            stack_rejected=stack_rejected,
         )
         if not cv2.imwrite(str(snapshot_path), annotated):
             raise RuntimeError(f"Failed to write annotated rear-audit image: {snapshot_path}")
@@ -1195,9 +1206,8 @@ class RearAuditPipeline:
                 "image_height": height,
                 "model_mode": self.config.model.mode,
                 "model_skipped": self.model_skipped,
-                "looks_like_stack": (
-                    primary_filtered_count > 0 or _looks_like_log_stack(stack_candidates)
-                ),
+                "looks_like_stack": looks_like_stack,
+                "stack_rejected": stack_rejected,
                 "primary_raw_count": primary_raw_count,
                 "primary_filtered_count": primary_filtered_count,
                 "hybrid_fallback_used": fallback_used,
