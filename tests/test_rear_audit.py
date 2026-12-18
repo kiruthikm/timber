@@ -21,6 +21,7 @@ from src.rear_audit import (
     load_image_bgr,
 )
 from src.schemas import AppConfig, RearAuditReport
+from src.volume import quarter_girth_cft
 
 
 class _MockRearDetector:
@@ -114,6 +115,76 @@ def test_rear_audit_pipeline_detects_thin_logs_and_writes_outputs(tmp_path: Path
     assert parsed["total_count"] == 4
     assert parsed["thin_count"] == 1
     assert parsed["metadata"]["hybrid_fallback_used"] is False
+
+
+def _three_log_detection(h: int, w: int) -> DetectionOutput:
+    """Three clean circles: two of radius 30 and one of radius 24."""
+    specs = [(100, 120, 30), (200, 120, 30), (300, 120, 24)]
+    masks = np.zeros((len(specs), h, w), dtype=bool)
+    boxes = np.zeros((len(specs), 4), dtype=np.float32)
+    for i, (cx, cy, r) in enumerate(specs):
+        canvas = np.zeros((h, w), dtype=np.uint8)
+        cv2.circle(canvas, (cx, cy), r, 1, -1)
+        masks[i] = canvas.astype(bool)
+        boxes[i] = [cx - r, cy - r, cx + r, cy + r]
+    return DetectionOutput(
+        masks=masks,
+        boxes_xyxy=boxes,
+        confidences=np.full((len(specs),), 0.9, dtype=np.float32),
+        class_ids=np.zeros((len(specs),), dtype=int),
+        class_names=["round log end"] * len(specs),
+        roles=["rear_log_end"] * len(specs),
+    )
+
+
+def test_rear_audit_reports_quarter_girth_volume_from_each_logs_own_diameter(tmp_path: Path) -> None:
+    """With a scale and a length every log gets its own cft and the report carries the total."""
+    h, w = 300, 400
+    img_path = tmp_path / "rear_volume.jpg"
+    assert cv2.imwrite(str(img_path), np.full((h, w, 3), 40, dtype=np.uint8))
+
+    cfg = AppConfig()
+    cfg.rear_audit.pixel_to_cm = 0.5
+    cfg.rear_audit.log_length_m = 3.0
+    pipeline = RearAuditPipeline(
+        config=cfg,
+        detector=_MockRearDetector(_three_log_detection(h, w)),  # type: ignore[arg-type]
+        enable_hybrid_fallback=False,
+    )
+    report = pipeline.audit_image(img_path, output_dir=tmp_path / "out", session_id="vol")
+
+    assert all(log.volume_cft is not None for log in report.logs)
+    expected = [quarter_girth_cft(log.diameter_px * 0.5, 3.0) for log in report.logs]
+    assert [log.volume_cft for log in report.logs] == pytest.approx(expected, abs=0.001)
+    assert report.total_volume_cft == pytest.approx(sum(expected), abs=0.01)
+    # The smaller log is not given the median size.
+    assert min(log.volume_cft for log in report.logs) < max(log.volume_cft for log in report.logs)
+
+    parsed = json.loads(Path(report.report_path).read_text(encoding="utf-8"))
+    assert parsed["total_volume_cft"] == pytest.approx(report.total_volume_cft)
+    assert parsed["metadata"]["volume"]["method"] == "quarter_girth"
+    assert parsed["metadata"]["volume"]["log_length_m"] == 3.0
+
+
+def test_rear_audit_gives_no_volume_without_both_scale_and_length(tmp_path: Path) -> None:
+    """A diameter in cm alone is not a volume: the length of the logs is not in the photo."""
+    h, w = 300, 400
+    img_path = tmp_path / "rear_novol.jpg"
+    assert cv2.imwrite(str(img_path), np.full((h, w, 3), 40, dtype=np.uint8))
+
+    for scale, length in ((0.5, None), (None, 3.0)):
+        cfg = AppConfig()
+        cfg.rear_audit.pixel_to_cm = scale
+        cfg.rear_audit.log_length_m = length
+        pipeline = RearAuditPipeline(
+            config=cfg,
+            detector=_MockRearDetector(_three_log_detection(h, w)),  # type: ignore[arg-type]
+            enable_hybrid_fallback=False,
+        )
+        report = pipeline.audit_image(img_path, output_dir=tmp_path / "out", session_id="novol")
+        assert report.total_volume_cft is None
+        assert all(log.volume_cft is None for log in report.logs)
+        assert report.metadata["volume"] is None
 
 
 def test_rear_audit_hybrid_fallback_detects_circles_when_primary_empty(tmp_path: Path) -> None:

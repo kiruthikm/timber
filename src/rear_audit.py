@@ -17,6 +17,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from src.detector import DetectionOutput, TimberDetector, is_out_of_memory
 from src.geometry import classify_batch_sizes, estimate_circle_diameter_px
 from src.schemas import AppConfig, RearAuditReport, RearLogRecord, SizeFlag
+from src.volume import LoadVolume, estimate_load_volume
 
 DetectionMethod = Literal["primary", "hough", "contour", "floor_pole"]
 
@@ -856,6 +857,7 @@ class RearAuditPipeline:
         session_id: str,
         method_counts: dict[str, int],
         stack_rejected: bool = False,
+        volume_cft: Optional[float] = None,
     ) -> np.ndarray:
         """Render numbered log circles/floor-pole boxes, size labels, and summary banner."""
         canvas = image_bgr.copy()
@@ -880,35 +882,47 @@ class RearAuditPipeline:
                 cv2.circle(canvas, (cx, cy), radius, color, circle_thickness, lineType=cv2.LINE_AA)
                 cv2.circle(canvas, (cx, cy), max(2, int(round(3 * scale))), color, -1, lineType=cv2.LINE_AA)
 
+            # With a scale and a length every log shows its own diameter and cft; a floor
+            # log has no outline, so its cft is marked "~" as an estimate at the median size.
             if record.location == "floor":
-                tag = f"#{record.log_id} FLOOR"
+                lines = [f"#{record.log_id} FLOOR"]
+                if record.volume_cft is not None:
+                    lines.append(f"~{record.volume_cft:.2f}cft")
+            elif record.volume_cft is not None and record.diameter_cm is not None:
+                lines = [f"#{record.log_id} {record.diameter_cm:.1f}cm", f"{record.volume_cft:.2f}cft"]
             else:
-                tag = f"#{record.log_id} {int(round(cand.diameter_px))}px"
+                lines = [f"#{record.log_id} {int(round(cand.diameter_px))}px"]
             if is_thin:
-                tag = f"{tag} THIN"
+                lines[0] = f"{lines[0]} THIN"
 
-            (tw, th), baseline = cv2.getTextSize(tag, font, label_font_scale, label_thickness)
+            sizes = [cv2.getTextSize(line, font, label_font_scale, label_thickness) for line in lines]
+            tw = max(size[0][0] for size in sizes)
+            th = max(size[0][1] for size in sizes)
+            baseline = max(size[1] for size in sizes)
             pad = max(3, int(round(4 * scale)))
+            line_step = th + max(3, pad)
+            extra = (len(lines) - 1) * line_step
             tx = max(4, min(width - tw - 2 * pad - 4, cx - tw // 2))
-            ty = max(th + 2 * pad + 4, min(height - 4, cy + th // 2))
+            ty = max(th + 2 * pad + 4, min(height - 4 - extra, cy + th // 2 - extra // 2))
 
             cv2.rectangle(
                 canvas,
                 (tx - pad, ty - th - pad),
-                (tx + tw + pad, ty + baseline // 2 + pad // 2),
+                (tx + tw + pad, ty + extra + baseline // 2 + pad // 2),
                 (20, 20, 20),
                 -1,
             )
-            cv2.putText(
-                canvas,
-                tag,
-                (tx, ty),
-                font,
-                label_font_scale,
-                color,
-                label_thickness,
-                lineType=cv2.LINE_AA,
-            )
+            for index, line in enumerate(lines):
+                cv2.putText(
+                    canvas,
+                    line,
+                    (tx, ty + index * line_step),
+                    font,
+                    label_font_scale,
+                    color,
+                    label_thickness,
+                    lineType=cv2.LINE_AA,
+                )
 
         banner_h = max(38, int(round(56 * scale)))
         overlay = canvas.copy()
@@ -925,6 +939,8 @@ class RearAuditPipeline:
             f"Det: P={method_counts['primary']} H={method_counts['hough']} "
             f"C={method_counts['contour']} Pole={method_counts['floor_pole']}"
         )
+        if volume_cft is not None:
+            banner_text += f" | Vol: {volume_cft:.1f} cft"
         if stack_rejected:
             banner_text = f"Rear Audit [{session_id}] | No truck log stack found in this photo"
         banner_scale = min(0.85 * scale, (width - 24) / max(1.0, len(banner_text) * 11.5))
@@ -1162,6 +1178,15 @@ class RearAuditPipeline:
         flags = list(stack_flags) + [None] * len(floor_poles_ordered)
 
         px_to_cm = self.config.rear_audit.pixel_to_cm
+        log_length_m = self.config.rear_audit.log_length_m
+        volume: Optional[LoadVolume] = None
+        if px_to_cm is not None and log_length_m is not None and stack_candidates:
+            volume = estimate_load_volume(
+                [None if c.method == "floor_pole" else c.diameter_px for c in ordered_candidates],
+                median_diameter_px,
+                float(px_to_cm),
+                float(log_length_m),
+            )
         logs: list[RearLogRecord] = []
         method_counts = {"primary": 0, "hough": 0, "contour": 0, "floor_pole": 0}
         for log_id, (cand, flag) in enumerate(zip(ordered_candidates, flags), start=1):
@@ -1183,6 +1208,7 @@ class RearAuditPipeline:
                     confidence=(
                         round(cand.confidence, 4) if cand.method == "primary" else None
                     ),
+                    volume_cft=volume.per_log_cft[log_id - 1] if volume else None,
                 )
             )
 
@@ -1196,6 +1222,7 @@ class RearAuditPipeline:
             session_id=resolved_session,
             method_counts=method_counts,
             stack_rejected=stack_rejected,
+            volume_cft=volume.total_cft if volume else None,
         )
         if not cv2.imwrite(str(snapshot_path), annotated):
             raise RuntimeError(f"Failed to write annotated rear-audit image: {snapshot_path}")
@@ -1210,6 +1237,7 @@ class RearAuditPipeline:
             median_diameter_px=round(median_diameter_px, 2),
             thin_count=thin_count,
             logs=logs,
+            total_volume_cft=volume.total_cft if volume else None,
             annotated_image_path=str(snapshot_path),
             report_path=str(report_path),
             metadata={
@@ -1234,6 +1262,12 @@ class RearAuditPipeline:
                 "min_area_px": int(self.config.rear_audit.min_area_px),
                 "max_area_ratio": float(self.config.rear_audit.max_area_ratio),
                 "pixel_to_cm": px_to_cm,
+                "log_length_m": log_length_m,
+                "volume": (
+                    volume.model_dump(exclude={"per_log_cft", "per_log_diameter_cm"})
+                    if volume
+                    else None
+                ),
             },
         )
         report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")

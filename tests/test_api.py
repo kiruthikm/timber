@@ -8,11 +8,13 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from src.api import create_app
 from src.detector import DetectionOutput
 from src.schemas import AppConfig
+from src.volume import quarter_girth_cft
 
 
 class _StubApiDetector:
@@ -470,6 +472,50 @@ def test_rear_correction_saves_checked_count_and_labels(tmp_path: Path) -> None:
         assert client.post("/corrections/rear", json=outside).status_code == 400
         assert client.post("/corrections/rear", json={**body, "session_id": "none"}).status_code == 404
         assert client.post("/corrections/rear", json={**body, "session_id": "../x"}).status_code == 422
+
+
+def test_rear_correction_saves_the_volume_of_the_checked_logs(tmp_path: Path) -> None:
+    """The record holds the quarter-girth cft; a log with no outline is counted at the median."""
+    app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
+    stack = {"location": "stack", "source": "detected"}
+    marks = [
+        {**stack, "x": 80, "y": 100, "diameter_px": 48},
+        {**stack, "x": 160, "y": 100, "diameter_px": 52},
+        {"x": 200, "y": 200, "diameter_px": None, "location": "floor", "source": "added"},
+    ]
+    scale = {"cm_per_px": 0.5, "log_length_m": 3.0, "scale_source": "reference"}
+
+    with TestClient(app) as client:
+        client.post(
+            "/analyze/rear-image?session_id=vol1",
+            files={"file": ("r.jpg", io.BytesIO(_encode_dummy_jpg_bytes()), "image/jpeg")},
+        )
+        body = {"session_id": "vol1", "marks": marks, "removed_log_ids": []}
+
+        data = client.post("/corrections/rear", json={**body, **scale}).json()
+        # 24 cm and 26 cm are measured; the floor log takes the median stack size, 50 px = 25 cm.
+        expected = [quarter_girth_cft(cm, 3.0) for cm in (24.0, 26.0, 25.0)]
+        assert data["volume"]["total_cft"] == pytest.approx(sum(expected), abs=0.01)
+        assert data["volume"]["estimated_log_count"] == 1
+        assert data["volume"]["estimated_cft"] == pytest.approx(expected[2], abs=0.01)
+        saved = client.get(data["saved_url"]).json()
+        assert saved["scale_source"] == "reference" and saved["volume"]["method"] == "quarter_girth"
+        # Every checked log is stored with the diameter and volume it was worked out from.
+        assert [m["diameter_cm"] for m in saved["marks"]] == pytest.approx([24.0, 26.0, 25.0])
+        assert [m["volume_cft"] for m in saved["marks"]] == pytest.approx(expected, abs=0.0001)
+        assert [m["volume_estimated"] for m in saved["marks"]] == [False, False, True]
+        assert sum(m["volume_cft"] for m in saved["marks"]) == pytest.approx(saved["volume"]["total_cft"], abs=0.01)
+
+        # No scale or no length: no volume, and the saved count is unaffected.
+        assert client.post("/corrections/rear", json=body).json()["volume"] is None
+        only_scale = client.post("/corrections/rear", json={**body, "cm_per_px": 0.5}).json()
+        assert only_scale["volume"] is None and only_scale["total"] == 3
+
+        # A floor dot with no stack log to take a size from cannot be given a volume.
+        dots = {**body, **scale, "marks": [marks[2]]}
+        assert client.post("/corrections/rear", json=dots).json()["volume"] is None
+
+        assert client.post("/corrections/rear", json={**body, **scale, "cm_per_px": 0}).status_code == 422
 
 
 def test_low_memory_falls_back_for_rear_and_explains_elsewhere(tmp_path: Path) -> None:

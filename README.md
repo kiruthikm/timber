@@ -52,7 +52,8 @@ timber/
 │   ├── rear_audit.py              # RearAuditPipeline (stack circles, CLAHE recovery, floor poles)
 │   ├── schemas.py                 # Pydantic v2 configs & report models + load_settings
 │   ├── tag_reader.py              # TagReaderPipeline (yellow circular tags + painted-ID crops)
-│   └── video_pipeline.py          # VideoLoadingPipeline (state machine, pan guard, delta/grapple drop)
+│   ├── video_pipeline.py          # VideoLoadingPipeline (state machine, pan guard, delta/grapple drop)
+│   └── volume.py                  # Quarter-girth cft from log end diameters
 ├── tests/
 │   ├── conftest.py
 │   ├── test_api.py
@@ -65,7 +66,8 @@ timber/
 │   ├── test_schemas.py
 │   ├── test_set_roi.py
 │   ├── test_tag_reader.py
-│   └── test_video_pipeline.py
+│   ├── test_video_pipeline.py
+│   └── test_volume.py
 ├── .dockerignore
 ├── .gitattributes
 ├── .gitignore
@@ -127,6 +129,12 @@ Open `http://127.0.0.1:8000/` to upload a rear stack photo, a yard tag photo, or
 - Counts are drafts. Rear results say when every mark came from circle-finding and none from the model.
 - Correct a rear result on the photo: click a mark to remove it, click or drag to add one, then **Save checked count**. The record goes to `data/outputs/corrections/<session>.json`.
 - When every kept log has an outline, a YOLO-seg image and label (class `2: rear_log_end`) are also saved under `data/outputs/corrections/images/` and `labels/`. Floor logs start as dots with no outline: remove each and drag a circle over its end. `prepare_dataset.py` does not read these yet.
+- **Volume (cft)**: each log's volume is the quarter-girth (Hoppus) rule, `(pi * diameter / 4)^2 * length`, so a 20 cm log of 3 m is 2.61 cft. This is 78.5% of the full-cylinder volume, so do not mix the two rules. A rear photo shows only the log ends, so the length is entered once for the whole load, and the scale (cm per pixel) comes from one of three places, most accurate first:
+  1. **Camera setup**: for a fixed camera, set `rear_audit.pixel_to_cm` (and `rear_audit.log_length_m`) in `config/settings.yaml`; every report then carries `volume_cft` per log, `total_volume_cft` and `metadata.volume`, and the annotated image shows the total.
+  2. **Line drawn on the photo**: on the page choose *Adding: measuring line*, drag along an object of known length that lies level with the log ends (a measuring stick or the truck bed), and enter its real length in cm.
+  3. **Typical log diameter**: enter the tape-measured diameter of the load's median log. This is only as good as those measurements.
+
+  Every log is worked out from its own diameter, and the vehicle total is the sum. The page lists each log's diameter (cm) and cft in a table with the vehicle total, and shows the same on hover; the annotated image labels each log `#12 25.0cm / 5.17cft`. The page recomputes everything as logs are added or removed, and **Save checked count** stores the total plus each log's `diameter_cm` and `volume_cft` in the record. Logs with an outline use their own diameter; logs with none (floor logs) are counted at the stack median and reported separately as estimated. Volume grows with the square of the diameter, so a 5% diameter error is about a 10% volume error, and each missed log removes its whole volume. The photo shows one end of each log only, so taper is not measured.
 
 ### 2. Docker (CPU)
 
@@ -274,7 +282,7 @@ Static artifacts (annotated snapshots, annotated videos, JSON reports) are mount
 | `POST` | `/analyze/rear-image` | Multipart `file` (+ optional query `session_id`, `force`) | Runs `RearAuditPipeline` and returns `RearAuditReport` fields with `/outputs/...` URLs + `output_urls` |
 | `POST` | `/analyze/stream` | JSON `{"rtsp_url", "max_seconds", "roi_profile", "session_id"}` | Validates `rtsp://`/`rtsps://`/`http://`/`https://`, runs `VideoLoadingPipeline`, and returns `/outputs/...` URLs + `output_urls` |
 | `GET` | `/` | — | Demo page |
-| `POST` | `/corrections/rear` | JSON `{"session_id", "marks", "removed_log_ids"}` | Saves a hand-checked rear count and, when complete, training labels |
+| `POST` | `/corrections/rear` | JSON `{"session_id", "marks", "removed_log_ids"}` plus optional `cm_per_px`, `log_length_m`, `scale_source` | Saves a hand-checked rear count (with its quarter-girth `volume` when the scale and length are given) and, when complete, training labels |
 | `POST` | `/analyze/tags` | Multipart `file` | Runs `TagReaderPipeline` and returns tags with `/outputs/...` crop URLs |
 | `POST` | `/live/stream` | JSON as `/analyze/stream` (`max_seconds` optional) | Starts a background live analysis; `409` if one is running |
 | `POST` | `/live/video` | Multipart `file` (+ optional query `roi_profile`) | Starts a background analysis of an uploaded clip |

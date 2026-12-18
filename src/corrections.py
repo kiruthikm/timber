@@ -6,10 +6,13 @@ import json
 import math
 from pathlib import Path
 import shutil
+import statistics
 from typing import Any, Literal, Optional
 
 from PIL import Image
 from pydantic import BaseModel, Field
+
+from src.volume import LoadVolume, estimate_load_volume
 
 REAR_LOG_END_CLASS_ID = 2  # matches data.yaml from scripts/prepare_dataset.py
 _POLYGON_POINTS = 24
@@ -31,6 +34,10 @@ class RearCorrection(BaseModel):
     session_id: str = Field(..., pattern=r"^[A-Za-z0-9_.-]+$")
     marks: list[CheckedMark] = Field(..., max_length=2000)
     removed_log_ids: list[int] = Field(default_factory=list, max_length=2000)
+    # With both set, the record also carries the quarter-girth volume of the checked logs.
+    cm_per_px: Optional[float] = Field(default=None, gt=0.0)
+    log_length_m: Optional[float] = Field(default=None, gt=0.0)
+    scale_source: Optional[Literal["camera", "reference", "typical_diameter"]] = None
 
 
 def source_image_path(outputs_dir: Path, session_id: str) -> Path:
@@ -47,6 +54,23 @@ def _label_line(mark: CheckedMark, width: int, height: int) -> str:
         ny = min(1.0, max(0.0, (mark.y + radius * math.sin(angle)) / height))
         coords.append(f"{nx:.6f} {ny:.6f}")
     return f"{REAR_LOG_END_CLASS_ID} {' '.join(coords)}"
+
+
+def _checked_volume(correction: RearCorrection) -> Optional[LoadVolume]:
+    """Quarter-girth volume of the checked logs, or ``None`` without a scale and a length."""
+    if correction.cm_per_px is None or correction.log_length_m is None or not correction.marks:
+        return None
+    stack_sizes = [m.diameter_px for m in correction.marks if m.location == "stack" and m.diameter_px]
+    median_px = float(statistics.median(stack_sizes)) if stack_sizes else None
+    try:
+        return estimate_load_volume(
+            [m.diameter_px for m in correction.marks],
+            median_px,
+            correction.cm_per_px,
+            correction.log_length_m,
+        )
+    except ValueError:  # a log with no outline and no stack log to take a size from
+        return None
 
 
 def save_rear_correction(correction: RearCorrection, outputs_dir: Path) -> dict[str, Any]:
@@ -79,6 +103,7 @@ def save_rear_correction(correction: RearCorrection, outputs_dir: Path) -> dict[
         label_path.unlink(missing_ok=True)
 
     floor = sum(1 for m in correction.marks if m.location == "floor")
+    volume = _checked_volume(correction)
     summary = {
         "session_id": correction.session_id,
         "total": len(correction.marks),
@@ -87,8 +112,17 @@ def save_rear_correction(correction: RearCorrection, outputs_dir: Path) -> dict[
         "added": sum(1 for m in correction.marks if m.source == "added"),
         "removed": len(correction.removed_log_ids),
         "unsized": unsized,
+        "volume": (
+            volume.model_dump(exclude={"per_log_cft", "per_log_diameter_cm"}) if volume else None
+        ),
     }
     record = {**summary, **correction.model_dump(exclude={"session_id"})}
+    if volume:
+        # Each checked log keeps its own diameter and volume, so the total can be audited.
+        for mark, cm, cft in zip(record["marks"], volume.per_log_diameter_cm, volume.per_log_cft):
+            mark["diameter_cm"] = cm
+            mark["volume_cft"] = cft
+            mark["volume_estimated"] = mark["diameter_px"] is None
     record_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
     return {
         **summary,

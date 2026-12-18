@@ -51,6 +51,8 @@ class RearLogRecord(BaseModel):
     size_flag: Optional[SizeFlag] = None
     # Set only for detections made by the model; shape-finding has no real confidence.
     confidence: Optional[float] = None
+    # Quarter-girth volume. A floor log has no outline, so it uses the median diameter.
+    volume_cft: Optional[float] = None
 
 
 class RearAuditReport(BaseModel):
@@ -62,6 +64,8 @@ class RearAuditReport(BaseModel):
     median_diameter_px: float
     thin_count: int
     logs: list[RearLogRecord]
+    # Set only when both rear_audit.pixel_to_cm and rear_audit.log_length_m are configured.
+    total_volume_cft: Optional[float] = None
     annotated_image_path: Optional[str] = None
     report_path: Optional[str] = None
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -147,6 +151,8 @@ class RearAuditConfig(BaseModel):
     max_area_ratio: float = Field(default=0.15, gt=0.0, le=1.0)
     thin_diameter_ratio: float = Field(default=0.75, gt=0.0, le=1.0)
     pixel_to_cm: Optional[float] = Field(default=None, gt=0.0)
+    # One length for every log in the load. With pixel_to_cm it gives the quarter-girth cft.
+    log_length_m: Optional[float] = Field(default=None, gt=0.0)
 
 
 class PathsConfig(BaseModel):

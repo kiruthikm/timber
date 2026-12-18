@@ -48,6 +48,17 @@
                     text-anchor:middle; dominant-baseline:central; pointer-events:none; }
   svg.editor .removed text { fill:#ff8080; }
   svg.editor .preview { stroke:#ffe600; }
+  svg.editor line { stroke-width:3px; vector-effect:non-scaling-stroke; }
+  svg.editor line.ref { stroke:#00d5ff; }
+  svg.editor line.preview { stroke-dasharray:6 5; }
+  .log-table { max-height:320px; overflow:auto; margin-top:8px; }
+  .log-table table { border-collapse:collapse; width:100%; font-size:13px; }
+  .log-table th, .log-table td { padding:4px 8px; border-bottom:1px solid var(--line); text-align:left; }
+  .log-table th { position:sticky; top:0; background:var(--card); }
+  .log-table td.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .log-table tr.total td { font-weight:600; }
+  .volume label { color:var(--muted); font-size:13px; }
+  .volume input[type=number] { font:inherit; width:90px; padding:6px; border:1px solid var(--line); border-radius:6px; }
 </style>
 </head>
 <body>
@@ -263,17 +274,126 @@ function rearEditor(data, extraStats) {
 
   const layer = svgEl("g");
   const preview = svgEl("circle", {class: "preview", r: 0});
+  const previewLine = svgEl("line", {class: "preview", visibility: "hidden"});
+  const refLine = svgEl("line", {class: "ref", visibility: "hidden"});
   const svg = svgEl("svg", {class: "editor", viewBox: `0 0 ${width} ${height}`},
-    svgEl("image", {href: data.source_image_url, width, height}), layer, preview);
+    svgEl("image", {href: data.source_image_url, width, height}), layer, refLine, preview, previewLine);
+  let ref = null;  // the measuring line, in photo pixels
 
   const total = stat(0, "logs (draft)");
   const stack = stat(0, "in the stack");
   const floor = stat(0, "on the floor");
   const thin = stat(0, "thin (stack only)");
+  const volumeStat = stat("–", "cft, whole vehicle");
   const kind = el("select", {},
-    el("option", {value: "stack"}, "stack log"), el("option", {value: "floor"}, "floor log"));
+    el("option", {value: "stack"}, "stack log"), el("option", {value: "floor"}, "floor log"),
+    el("option", {value: "measure"}, "measuring line (for the scale)"));
   const save = el("button", {type: "button", class: "primary"}, "Save checked count");
   const status = el("span", {});
+
+  // Volume: quarter-girth rule, (pi * diameter / 4)^2 * length, one length for the whole load.
+  const CFT_PER_M3 = 35.3146667;
+  const FT_PER_M = 3.280839895;
+  const quarterGirthCft = (cm, metres) => (Math.PI * cm / 100 / 4) ** 2 * metres * CFT_PER_M3;
+  const lengthInput = el("input", {type: "number", min: "0", step: "0.1"});
+  const unit = el("select", {}, el("option", {value: "ft"}, "ft"), el("option", {value: "m"}, "m"));
+  const scaleMode = el("select", {});
+  if (data.metadata.pixel_to_cm) scaleMode.append(el("option", {value: "camera"}, "camera setup"));
+  scaleMode.append(el("option", {value: "reference"}, "line drawn on the photo"),
+    el("option", {value: "typical"}, "typical log diameter"));
+  const scaleInput = el("input", {type: "number", min: "0", step: "0.1"});
+  const scaleLabel = el("label", {});
+  const volumeNote = el("p", {class: "hint"});
+  try {
+    lengthInput.value = localStorage.getItem("timber.length") || "";
+    unit.value = localStorage.getItem("timber.unit") || "ft";
+  } catch (error) { /* a private window may block storage; the page works without it */ }
+  if (data.metadata.log_length_m) {
+    lengthInput.value = String(data.metadata.log_length_m);
+    unit.value = "m";
+  }
+
+  function volumeNow(kept) {
+    const metres = parseFloat(lengthInput.value) / (unit.value === "ft" ? FT_PER_M : 1);
+    const sizes = kept.filter((mark) => mark.location === "stack" && mark.d).map((mark) => mark.d)
+      .sort((a, b) => a - b);
+    const mid = sizes.length >> 1;
+    const median = !sizes.length ? null : sizes.length % 2 ? sizes[mid] : (sizes[mid - 1] + sizes[mid]) / 2;
+    const entered = parseFloat(scaleInput.value);
+    let cmPerPx = null;
+    if (scaleMode.value === "camera") {
+      cmPerPx = data.metadata.pixel_to_cm;
+    } else if (entered > 0 && scaleMode.value === "reference" && ref) {
+      cmPerPx = entered / (Math.hypot(ref.x2 - ref.x1, ref.y2 - ref.y1) || NaN);
+    } else if (entered > 0 && scaleMode.value === "typical" && median) {
+      cmPerPx = entered / median;
+    }
+    if (!(metres > 0) || !(cmPerPx > 0) || (kept.some((mark) => !mark.d) && !median)) return null;
+    // Every log is worked out from its own diameter; only a log with no outline uses the median.
+    const items = kept.map((mark) => {
+      const cm = (mark.d || median) * cmPerPx;
+      return {mark, cm, cft: quarterGirthCft(cm, metres), estimated: !mark.d};
+    });
+    let totalCft = 0, estimated = 0, estimatedCount = 0;
+    for (const item of items) {
+      totalCft += item.cft;
+      if (item.estimated) { estimated += item.cft; estimatedCount += 1; }
+    }
+    return {metres, cmPerPx, median, totalCft, estimated, estimatedCount, items};
+  }
+
+  const tableSummary = el("summary", {}, "Volume of each log");
+  const logTable = el("div", {class: "log-table"});
+  const tableBox = el("details", {class: "card", open: ""}, tableSummary, logTable);
+  tableBox.hidden = true;
+
+  function renderTable(v) {
+    tableBox.hidden = !v;
+    if (!v) return;
+    tableSummary.textContent = `Volume of each log · vehicle total ${v.totalCft.toFixed(1)} cft`;
+    const head = el("tr", {}, ...["#", "Where", "Diameter (cm)", "Volume (cft)", "Basis"].map((name) => el("th", {}, name)));
+    const rows = v.items.map((item, index) => el("tr", {},
+      el("td", {}, String(index + 1)),
+      el("td", {}, item.mark.location),
+      el("td", {class: "num"}, item.cm.toFixed(1)),
+      el("td", {class: "num"}, item.cft.toFixed(2)),
+      el("td", {}, item.estimated ? "median size (draw its end to measure it)"
+        : item.mark.added ? "drawn by you" : "measured")));
+    const foot = el("tr", {class: "total"},
+      el("td", {colspan: "3"}, `Vehicle total · ${v.items.length} logs · ${v.metres.toFixed(2)} m each`),
+      el("td", {class: "num"}, v.totalCft.toFixed(2)), el("td", {}));
+    logTable.replaceChildren(el("table", {}, el("thead", {}, head), el("tbody", {}, ...rows, foot)));
+  }
+
+  function updateVolume(kept) {
+    const mode = scaleMode.value;
+    scaleInput.hidden = scaleLabel.hidden = mode === "camera";
+    scaleLabel.textContent = mode === "reference" ? "Real length of the line (cm)" : "Typical log diameter (cm)";
+    const v = volumeNow(kept);
+    show(volumeStat, v ? v.totalCft.toFixed(1) : "–");
+    if (v) {
+      volumeNote.textContent = `Scale ${v.cmPerPx.toFixed(4)} cm per pixel · median log ${v.median ? (v.median * v.cmPerPx).toFixed(1) : "?"} cm`
+        + (v.estimatedCount ? ` · ${v.estimatedCount} log(s) with no outline are counted at the median size`
+          + ` (${v.estimated.toFixed(1)} cft of the total)` : "");
+    } else if (mode === "reference" && !ref) {
+      volumeNote.textContent = "Choose Adding: measuring line, then drag along an object of known length that "
+        + "lies level with the log ends (a measuring stick, for example), and enter its real length.";
+    } else {
+      volumeNote.textContent = "Enter the log length and the scale to get the volume.";
+    }
+    renderTable(v);
+    return v;
+  }
+
+  function persistVolumeInputs() {
+    try {
+      localStorage.setItem("timber.length", lengthInput.value);
+      localStorage.setItem("timber.unit", unit.value);
+    } catch (error) { /* optional convenience only */ }
+  }
+  for (const control of [lengthInput, unit, scaleMode, scaleInput]) {
+    control.addEventListener("input", () => { persistVolumeInputs(); draw(); });
+  }
 
   const show = (box, value) => { box.firstChild.textContent = String(value); };
 
@@ -283,6 +403,10 @@ function rearEditor(data, extraStats) {
     show(stack, kept.filter((mark) => mark.location === "stack").length);
     show(floor, kept.filter((mark) => mark.location === "floor").length);
     show(thin, kept.filter((mark) => mark.thin).length);
+    const v = updateVolume(kept);
+    const info = new Map((v ? v.items : []).map((item, index) => [item.mark, {...item, number: index + 1}]));
+    refLine.setAttribute("visibility", ref ? "visible" : "hidden");
+    if (ref) for (const key of ["x1", "y1", "x2", "y2"]) refLine.setAttribute(key, ref[key]);
     let number = 0;  // only kept logs are numbered, so the last number equals the count
     layer.replaceChildren(...marks.map((mark) => {
       const names = [mark.location, mark.thin && "thin", mark.added && "added",
@@ -290,7 +414,13 @@ function rearEditor(data, extraStats) {
       const radius = mark.d ? mark.d / 2 : typical * 0.16;
       const label = svgEl("text", {x: mark.x, y: mark.y, "font-size": typical * 0.26});
       label.textContent = mark.removed ? "✕" : String(++number);
-      return svgEl("g", {class: names}, svgEl("circle", {cx: mark.x, cy: mark.y, r: radius}), label);
+      const parts = [svgEl("circle", {cx: mark.x, cy: mark.y, r: radius}), label];
+      const item = info.get(mark);  // hover a log to see its own diameter and volume
+      if (item) {
+        parts.push(svgEl("title", {}, `#${item.number} · ${item.cm.toFixed(1)} cm · ${item.cft.toFixed(2)} cft`
+          + (item.estimated ? " (estimated at the median size)" : "")));
+      }
+      return svgEl("g", {class: names}, ...parts);
     }));
   }
 
@@ -328,23 +458,44 @@ function rearEditor(data, extraStats) {
     dragged = false;
     svg.setPointerCapture(event.pointerId);
   });
+  const clearPreview = () => {
+    preview.setAttribute("r", 0);
+    previewLine.setAttribute("visibility", "hidden");
+  };
   svg.addEventListener("pointermove", (event) => {
     if (!start) return;
     dragged = dragged || Math.hypot(event.clientX - start.x, event.clientY - start.y) > 6;
     if (!dragged) return;
     const point = toImage(event);
+    if (kind.value === "measure") {
+      previewLine.setAttribute("visibility", "visible");
+      for (const [key, value] of [["x1", start.point.x], ["y1", start.point.y], ["x2", point.x], ["y2", point.y]]) {
+        previewLine.setAttribute(key, value);
+      }
+      return;
+    }
     preview.setAttribute("cx", start.point.x);
     preview.setAttribute("cy", start.point.y);
     preview.setAttribute("r", Math.hypot(point.x - start.point.x, point.y - start.point.y));
   });
-  svg.addEventListener("pointercancel", () => { start = null; preview.setAttribute("r", 0); });
+  svg.addEventListener("pointercancel", () => { start = null; clearPreview(); });
   svg.addEventListener("pointerup", (event) => {
     if (!start) return;
     const {point} = start;
     start = null;
-    preview.setAttribute("r", 0);
+    clearPreview();
     const inside = point.x >= 0 && point.y >= 0 && point.x <= width && point.y <= height;
     if (!inside) return;
+    if (kind.value === "measure") {
+      // The line only sets the scale; it is not a log, so it is not an edit of the count.
+      if (dragged) {
+        const end = toImage(event);
+        ref = {x1: point.x, y1: point.y, x2: end.x, y2: end.y};
+        scaleMode.value = "reference";
+        draw();
+      }
+      return;
+    }
     if (dragged) {
       const end = toImage(event);
       add(point.x, point.y, 2 * Math.hypot(end.x - point.x, end.y - point.y));
@@ -358,6 +509,7 @@ function rearEditor(data, extraStats) {
     save.disabled = true;
     status.textContent = "Saving…";
     try {
+      const v = volumeNow(marks.filter((mark) => !mark.removed));
       const result = await api("/corrections/rear", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
@@ -368,10 +520,13 @@ function rearEditor(data, extraStats) {
             x: mark.x, y: mark.y, diameter_px: mark.d, location: mark.location,
             source: mark.added ? "added" : "detected",
           })),
+          ...(v ? {cm_per_px: v.cmPerPx, log_length_m: v.metres,
+            scale_source: {camera: "camera", reference: "reference", typical: "typical_diameter"}[scaleMode.value]} : {}),
         }),
       });
       total.lastChild.textContent = "logs (checked)";
-      status.replaceChildren(`Saved: ${result.total} logs. `,
+      status.replaceChildren(`Saved: ${result.total} logs`,
+        result.volume ? ` · ${result.volume.total_cft.toFixed(1)} cft. ` : ". ",
         el("a", {href: result.saved_url, target: "_blank"}, "Open record"),
         result.labels_url ? " · Training labels saved too."
           : ` · No training labels yet: ${result.unsized} log(s) have no outline. Click each blue dot to `
@@ -385,11 +540,19 @@ function rearEditor(data, extraStats) {
 
   draw();
   return el("div", {},
-    el("div", {class: "stats"}, total, stack, floor, thin, ...extraStats),
+    el("div", {class: "stats"}, total, stack, floor, thin, volumeStat, ...extraStats),
     el("p", {class: "hint"}, "Click a mark to remove it (click again to restore). Click a missed log to add it, "
       + "or drag from its centre to its edge to draw it to size."),
+    el("div", {class: "card volume"},
+      el("div", {class: "row"},
+        el("label", {}, "Log length "), lengthInput, unit,
+        el("label", {style: "margin-left:12px"}, "Scale from "), scaleMode, scaleLabel, scaleInput),
+      volumeNote,
+      el("p", {class: "hint"}, "Volume uses each log's own measured diameter. For the best accuracy, use a measuring "
+        + "line over an object of known length level with the log ends; a typical diameter is only as good as the "
+        + "tape measurements behind it, and an error in diameter is doubled in the volume.")),
     el("div", {class: "row", style: "margin:10px 0"}, el("label", {}, "Adding: ", kind), save, status),
-    svg);
+    svg, tableBox);
 }
 
 function tagNodes(data) {

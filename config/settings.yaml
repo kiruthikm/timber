@@ -89,7 +89,8 @@ rear_audit:
   min_area_px: 400
   max_area_ratio: 0.15
   thin_diameter_ratio: 0.75
-  pixel_to_cm: null
+  pixel_to_cm: null      # centimetres per pixel; only for a fixed camera that has been calibrated
+  log_length_m: 3.8      # every log is cut to this length; with pixel_to_cm it gives the cft
 
 paths:
   raw_dir: data/raw
