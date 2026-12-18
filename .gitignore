@@ -29,6 +29,11 @@ weights/
 runs/
 models/*
 !models/.gitkeep
+# Shipped so a fresh clone can count videos: the trained counter and the tiny text-embedding cache.
+# The large zero-shot weights (mobile_sam.pt, yolov8s-worldv2.pt) download on first use.
+!models/best.pt
+!models/prompt_cache/
+!models/prompt_cache/*.pt
 
 # Raw, extracted, dataset, and generated output artifacts (preserve empty dirs)
 data/*

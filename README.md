@@ -95,6 +95,8 @@ python scripts/build_prompt_cache.py   # once, while online
 
 `build_prompt_cache.py` saves the zero-shot text embeddings to `models/prompt_cache/`. The app then never loads the CLIP text model, which needs about 1 GB more memory than detection itself. Without the cache it is built on first use.
 
+**On a new computer:** `git clone -b feat/demo-page <repo url>` already includes `models/best.pt` (the trained video counter) and `models/prompt_cache/`, so skip `build_prompt_cache.py`. The larger zero-shot weights (`mobile_sam.pt`, `yolov8s-worldv2.pt`) are not in git and download on first use, so run the rear-photo tab once while online. Site clips and the training dataset (`data/`) are not in git either: copy `data/video_dataset/` over by hand if you want to retrain.
+
 The environment and weights need about 3 GB of disk. Keep free space on the system drive too: uploads pass through the temp folder, and Windows needs room there to extend memory. Videos peak at about 1.5 GB of memory on CPU.
 
 Run the unit and integration test suite:
