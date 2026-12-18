@@ -174,6 +174,28 @@ def test_train_yolo_seg_validates_and_exports_weights(tmp_path: Path, monkeypatc
     assert exported.read_bytes() == b"FAKE_YOLO_WEIGHTS"
 
 
+def test_validate_dataset_yaml_relative_path_without_path_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A relative data.yaml with no `path:` key resolves against its own folder, not twice."""
+    ds_dir = tmp_path / "data" / "video_dataset"
+    for split in ("train", "val"):
+        _write_dummy_jpg(ds_dir / "images" / split / "a.jpg")
+        (ds_dir / "labels" / split).mkdir(parents=True, exist_ok=True)
+        (ds_dir / "labels" / split / "a.txt").write_text(
+            "0 0.1 0.1 0.5 0.1 0.5 0.5 0.1 0.5\n", encoding="utf-8"
+        )
+    (ds_dir / "data.yaml").write_text(
+        yaml.safe_dump({"train": "images/train", "val": "images/val", "names": {0: "timber"}}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    stats = train_mod._validate_dataset_yaml(Path("data/video_dataset/data.yaml"))
+    assert stats["train_images"] == 1
+    assert stats["val_labels"] == 1
+
+
 def test_prepare_dataset_burst_grouping_and_skip_occluded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

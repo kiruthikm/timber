@@ -43,6 +43,7 @@ logger = logging.getLogger(__name__)
 _STREAM_SCHEMES = ("rtsp://", "rtsps://", "http://", "https://")
 _DEFAULT_FALLBACK_FPS = 30.0
 _MAX_VALID_STREAM_FPS = 120.0
+ROI_PROFILE_AUTO = "auto"  # roi_profile value: landscape_side or portrait_side by frame shape
 _MAX_GRAPPLE_BOX_AREA_RATIO = 0.25
 _PAN_DOWNSCALE_WH = (160, 90)
 _PAN_MIN_TEXTURE_STD = 15.0
@@ -383,7 +384,7 @@ class VideoLoadingPipeline:
 
     def _ensure_detector(self) -> TimberDetector:
         if self.detector is None:
-            self.detector = TimberDetector(self.config)
+            self.detector = TimberDetector(self.config.for_video())
         return self.detector
 
     def _create_roi_zone(
@@ -877,9 +878,12 @@ class VideoLoadingPipeline:
         if max_seconds is not None and max_seconds <= 0.0:
             raise ValueError(f"max_seconds must be positive when provided, got {max_seconds}")
 
+        # "auto" picks the side-view profile that matches the picture's shape once the first
+        # frame is read; until then the generic ROI stands in.
+        auto_roi = roi_profile == ROI_PROFILE_AUTO
         roi_points, roi_is_norm, resolved_roi_profile = _resolve_roi_spec(
             self.config,
-            roi_profile=roi_profile,
+            roi_profile=None if auto_roi else roi_profile,
         )
 
         is_stream = _is_stream_url(video_path)
@@ -986,6 +990,11 @@ class VideoLoadingPipeline:
 
                 if roi_polygon is None:
                     frame_h, frame_w = frame_bgr.shape[:2]
+                    if auto_roi:
+                        roi_points, roi_is_norm, resolved_roi_profile = _resolve_roi_spec(
+                            self.config,
+                            roi_profile="landscape_side" if frame_w >= frame_h else "portrait_side",
+                        )
                     roi_polygon = _build_roi_polygon(roi_points, roi_is_norm, frame_w, frame_h)
                     grapple_roi_zone = self._create_roi_zone(roi_polygon)
                     timber_roi_zone = self._create_roi_zone(roi_polygon)
@@ -1332,6 +1341,7 @@ class VideoLoadingPipeline:
             "roi_profile": resolved_roi_profile,
             "roi_polygon": roi_polygon.tolist() if roi_polygon is not None else [],
             "counting_mode": counting_mode,
+            "detector_mode": getattr(detector, "mode", None),  # model that produced this count
             "count_source": count_source,
             "event_count_sources": event_count_sources,
             "bed_delta_logged": bed_delta_logged,

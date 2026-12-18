@@ -197,6 +197,31 @@ def test_video_pipeline_eof_fallback_without_clear_event(tmp_path: Path) -> None
     assert Path(report.snapshot_paths[0]).exists()
 
 
+def test_video_pipeline_auto_roi_profile_follows_frame_shape(tmp_path: Path) -> None:
+    """roi_profile="auto" resolves to the landscape or portrait side profile from frame shape."""
+    cfg = AppConfig()
+    cfg.video.target_fps = 4.0
+
+    for w, h, expected in ((400, 300, "landscape_side"), (300, 400, "portrait_side")):
+        script = [_make_rect_detection(h, w, []) for _ in range(4)]
+        video_path = tmp_path / f"auto_{expected}.mp4"
+        _write_synthetic_video(video_path, num_frames=len(script), fps=4.0, width=w, height=h)
+        report = VideoLoadingPipeline(
+            config=cfg,
+            detector=_ScriptedVideoDetector(script),  # type: ignore[arg-type]
+        ).process_video(
+            video_path,
+            output_dir=tmp_path / f"out_{expected}",
+            session_id=f"auto_{expected}",
+            roi_profile="auto",
+        )
+        assert report.metadata["roi_profile"] == expected
+        # The polygon is the named profile's, not the generic whole-frame one.
+        expected_poly = cfg.video.roi_profiles[expected]
+        top = min(p[1] for p in report.metadata["roi_polygon"])
+        assert top == pytest.approx(min(p[1] for p in expected_poly) * h, abs=1.0)
+
+
 def test_video_pipeline_max_seconds_and_roi_profiles(tmp_path: Path) -> None:
     """max_seconds truncates ingestion cleanly and roi_profile selects named ROIs."""
     w, h = 400, 300

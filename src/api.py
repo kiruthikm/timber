@@ -160,6 +160,51 @@ def get_detector(fastapi_app: Optional[FastAPI] = None) -> TimberDetector:
     return detector
 
 
+def video_model_ready(cfg: AppConfig) -> bool:
+    """False only when videos are set to the trained model and its weights file is missing."""
+    return cfg.video_mode() != "custom" or Path(cfg.model.custom_weights_path).exists()
+
+
+def require_video_model(cfg: AppConfig) -> None:
+    """Raise a clear 503 when the configured trained video model has no weights file."""
+    if not video_model_ready(cfg):
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                f"Trained video model not found at {cfg.model.custom_weights_path}. "
+                "Train it (see the README) or set video.detector_mode to null."
+            ),
+        )
+
+
+def get_video_detector(fastapi_app: Optional[FastAPI] = None) -> TimberDetector:
+    """Detector for videos and live streams.
+
+    Normally the shared detector; a second, separate one when ``video.detector_mode`` names a
+    different model than ``model.mode`` (the trained model for videos, shape-finding for photos).
+    """
+    target_app = fastapi_app or app
+    cfg = get_config(target_app)
+    if not cfg.uses_separate_video_model():
+        return get_detector(target_app)
+
+    detector = getattr(target_app.state, "video_detector", None)
+    if detector is not None:
+        return detector
+    require_video_model(cfg)
+
+    lock = getattr(target_app.state, "detector_lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        target_app.state.detector_lock = lock
+    with lock:
+        detector = getattr(target_app.state, "video_detector", None)
+        if detector is None:
+            detector = TimberDetector(cfg.for_video())
+            target_app.state.video_detector = detector
+    return detector
+
+
 def _serialize_video_report(
     report: TruckSessionReport,
     outputs_dir: Path,
@@ -311,6 +356,8 @@ def create_app(
             "device": det.device,
             "fp16": det.is_fp16,
             "mode": cfg.model.mode,
+            "video_mode": cfg.video_mode(),
+            "video_model_ready": video_model_ready(cfg),
         }
 
     @fastapi_app.post("/analyze/video")
@@ -321,7 +368,7 @@ def create_app(
         """Run event-triggered timber counting and sizing on an uploaded loading video."""
         cfg = get_config(fastapi_app)
         outputs_root = _resolve_outputs_dir(cfg)
-        det = get_detector(fastapi_app)
+        det = get_video_detector(fastapi_app)
         safe_name = _sanitize_filename(file.filename, "upload_video.mp4")
         resolved_session = session_id or f"{Path(safe_name).stem}_{uuid4().hex[:8]}"
 
@@ -420,7 +467,7 @@ def create_app(
 
         cfg = get_config(fastapi_app)
         outputs_root = _resolve_outputs_dir(cfg)
-        det = get_detector(fastapi_app)
+        det = get_video_detector(fastapi_app)
         resolved_session = payload.session_id or f"stream_{uuid4().hex[:8]}"
 
         pipeline = VideoLoadingPipeline(config=cfg, detector=det)
@@ -481,11 +528,12 @@ def create_app(
     ) -> dict[str, Any]:
         """Start the single background session, refusing while another one runs."""
         cfg = get_config(fastapi_app)
+        require_video_model(cfg)  # fail on the request, not silently inside the thread
         outputs_root = _resolve_outputs_dir(cfg)
 
         def _run(session: LiveSession) -> dict[str, Any]:
             try:
-                pipeline = VideoLoadingPipeline(config=cfg, detector=get_detector(fastapi_app))
+                pipeline = VideoLoadingPipeline(config=cfg, detector=get_video_detector(fastapi_app))
                 report = pipeline.process_video(
                     source,
                     outputs_root,

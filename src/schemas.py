@@ -110,6 +110,10 @@ class VideoConfig(BaseModel):
     delta_iou_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
     min_timber_area_px: int = Field(default=1500, ge=0)
     save_annotated_video: bool = False
+    # Model for videos and live streams. None uses ``model.mode`` for everything; "custom"
+    # runs videos on the trained ``model.custom_weights_path`` while rear photos keep using
+    # ``model.mode`` (the trained model has no rear-log-end class).
+    detector_mode: Optional[Literal["zero_shot", "custom"]] = None
     counting_mode: Literal["bed_delta", "grapple_drop", "hybrid"] = "hybrid"
     roi_polygon_norm: list[list[float]] = Field(
         default_factory=lambda: [[0.0, 0.25], [1.0, 0.25], [1.0, 0.95], [0.0, 0.95]]
@@ -164,6 +168,22 @@ class AppConfig(BaseModel):
     geometry: GeometryConfig = Field(default_factory=GeometryConfig)
     rear_audit: RearAuditConfig = Field(default_factory=RearAuditConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
+
+    def video_mode(self) -> str:
+        """The model mode videos and live streams run on."""
+        return self.video.detector_mode or self.model.mode
+
+    def uses_separate_video_model(self) -> bool:
+        """True when videos run on a different model than photos."""
+        return self.video_mode() != self.model.mode
+
+    def for_video(self) -> "AppConfig":
+        """This config with ``model.mode`` set to the video model (self when they match)."""
+        if not self.uses_separate_video_model():
+            return self
+        video_cfg = self.model_copy(deep=True)
+        video_cfg.model.mode = self.video_mode()  # type: ignore[assignment]
+        return video_cfg
 
 
 def load_settings(config_path: str | Path = "config/settings.yaml") -> AppConfig:

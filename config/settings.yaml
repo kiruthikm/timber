@@ -34,16 +34,23 @@ video:
   delta_iou_threshold: 0.35
   min_timber_area_px: 1500
   save_annotated_video: false
-  counting_mode: hybrid # "bed_delta", "grapple_drop", or "hybrid"
-  # Normalized [x, y] ROI polygon covering the truck bed across both landscape (1920x1080)
-  # and portrait (-90 rotated 1080x1920) yard videos. Note: landscape clips (e.g. 131838)
-  # have ground log piles near y > 0.85, whereas portrait clips (e.g. 132807) have truck-bed
-  # logs in y = 0.60..0.98; tune per camera angle if needed via explicit roi_polygon.
+  # Model for videos and live streams. "custom" = the trained models/best.pt (finds the logs
+  # held in the grapple); rear photos and yard tags keep using model.mode above. null = use
+  # model.mode for everything.
+  detector_mode: custom
+  # The trained model marks only logs held by the grapple, so count them when the grapple lets
+  # go ("grapple_drop"). "bed_delta" / "hybrid" need a model that also sees logs on the bed.
+  counting_mode: grapple_drop # "bed_delta", "grapple_drop", or "hybrid"
+  # The truck-bay zone for the FIXED camera: where the grapple, with the logs it holds, is over
+  # the truck. A load is counted when the grapple leaves it, so cover the bed and the space above
+  # it and leave out the log piles the grapple picks from. Mark it on a real frame with
+  #   python scripts/set_roi.py --source <video or rtsp url> --at 10
+  # and paste what it prints here. The values below are the landscape sample clips' truck zone.
   roi_polygon_norm:
-    - [0.0, 0.25]
-    - [1.0, 0.25]
-    - [1.0, 0.95]
-    - [0.0, 0.95]
+    - [0.04, 0.42]
+    - [0.78, 0.42]
+    - [0.78, 0.82]
+    - [0.04, 0.82]
   roi_polygon: null
   # Set active_roi_profile to a key in roi_profiles (e.g. "landscape_side" or "portrait_side")
   # or leave null to use explicit roi_polygon / roi_polygon_norm above.

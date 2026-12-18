@@ -49,9 +49,11 @@ def _validate_dataset_yaml(data_yaml: Path) -> dict[str, int]:
 
     payload = yaml.safe_load(data_yaml.read_text(encoding="utf-8")) or {}
     base_raw = payload.get("path")
+    # A missing `path:` means "the folder holding the YAML". Resolve it as-is: joining a
+    # relative YAML folder onto itself doubles the path (data/video_dataset/data/video_dataset).
     base_dir = Path(base_raw) if base_raw else data_yaml.parent
     if not base_dir.is_absolute():
-        base_dir = (data_yaml.parent / base_dir).resolve()
+        base_dir = (base_dir if not base_raw else data_yaml.parent / base_dir).resolve()
 
     stats: dict[str, int] = {}
     for split in ("train", "val"):

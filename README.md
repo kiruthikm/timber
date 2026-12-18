@@ -42,6 +42,7 @@ timber/
 │   ├── train_yolo_seg.py          # Fine-tune yolo11s-seg.pt and export models/best.pt
 │   ├── run_prototype.py           # Run rear audit + video loading CLI prototype
 │   ├── run_tag_reader.py          # Run yard yellow SUN tag & painted-ID cropper
+│   ├── set_roi.py                 # Click the truck-bay zone on a camera frame, print config lines
 │   └── run_eval.py                # Full-corpus rear, video, and confidence-sweep evaluator
 ├── src/
 │   ├── __init__.py
@@ -62,6 +63,7 @@ timber/
 │   ├── test_geometry.py
 │   ├── test_rear_audit.py
 │   ├── test_schemas.py
+│   ├── test_set_roi.py
 │   ├── test_tag_reader.py
 │   └── test_video_pipeline.py
 ├── .dockerignore
@@ -117,6 +119,8 @@ Open `http://127.0.0.1:8000/` to upload a rear stack photo, a yard tag photo, or
 - Model weights download on first use. Run each tab once while online before an offline demo.
 - A rear photo whose marks vary widely in size and overlap is treated as not a log stack: no count is shown, with a button to count it anyway (`force=true` on the API), and any yard tags in it are read and drawn on the annotated image and report instead. This is a rule of thumb from one truck and does not catch every non-stack photo.
 - If the model cannot load for lack of memory, the rear count continues with circle-finding and says so.
+- **Models**: videos and live streams run on the trained `models/best.pt` (`video.detector_mode: custom`); rear photos and yard tags keep using `model.mode`. The page header shows both, and every video report records the model in `metadata.detector_mode`. If the weights file is missing, video requests fail with a message saying so instead of silently counting 0. Restart the server after changing the config or replacing `models/best.pt`.
+- **Camera angle** defaults to **Configured zone (fixed camera)**: the `video.roi_polygon_norm` in `config/settings.yaml`. Set it once for your camera with `python scripts/set_roi.py --source <video or rtsp url>` (click the corners of the truck bay, paste what it prints). **Auto** is for handheld test clips: it uses the landscape or portrait side zone according to the video's shape (`roi_profile=auto` on the API). A zone that also covers the log piles counts the grapple's work there as loads.
 - One video or live analysis runs at a time. A live view analyzes the newest frame (up to `video.target_fps`) and does not reconnect if the camera drops.
 - Counts are drafts. Rear results say when every mark came from circle-finding and none from the model.
 - Correct a rear result on the photo: click a mark to remove it, click or drag to add one, then **Save checked count**. The record goes to `data/outputs/corrections/<session>.json`.
@@ -208,7 +212,14 @@ The zero-shot model finds no logs in the yard clips, so video counts stay `0` un
    python scripts/review_labels.py data/video_dataset
    ```
 
-2. Zip the `data/video_dataset` folder and train on a machine with a GPU, for example Google Colab. Do not train on an 8 GB computer without a GPU.
+2. Train. With a GPU (or Google Colab), zip `data/video_dataset` and use the commands below. Without one, the nano model is small enough for an 8 GB CPU-only computer: about 70 seconds per epoch at 800 px with batch 4, so 80 epochs take roughly 1.5 hours. Close the browser and other heavy programs first, since free memory is tight.
+
+   ```bash
+   python scripts/train_yolo_seg.py --data data/video_dataset/data.yaml --model yolo11n-seg.pt \
+     --epochs 80 --imgsz 800 --batch 4 --device cpu --workers 0 --patience 25 --name video_counter
+   ```
+
+   That writes `models/best.pt` directly, so skip the copy step below. For a GPU:
 
    ```bash
    pip install ultralytics
@@ -216,14 +227,15 @@ The zero-shot model finds no logs in the yard clips, so video counts stay `0` un
    yolo segment train model=yolo11s-seg.pt data=video_dataset/data.yaml imgsz=960 epochs=100 batch=8 patience=20
    ```
 
-3. Copy the resulting `runs/segment/train*/weights/best.pt` to `models/best.pt`, then set these in `config/settings.yaml`:
+3. Copy the resulting `runs/segment/train*/weights/best.pt` to `models/best.pt`. The shipped `config/settings.yaml` already uses it for videos:
 
    ```yaml
-   model:
-     mode: custom
    video:
+     detector_mode: custom       # videos and live streams use models/best.pt
      counting_mode: grapple_drop
    ```
+
+   Leave `model.mode: zero_shot` so rear photos keep their model (the trained one has no rear-log-end class). Set `video.detector_mode: null` to run everything on `model.mode`.
 
 A load is counted when the grapple leaves the truck-bed ROI, or at the end of the video if the grapple was last seen empty. If a video has no completed load at all, the biggest load seen in the grapple is counted as a fallback, even if it was still in the air, and the report marks `fallback_used`. A model without a `rear_log_end` class leaves rear-photo counting on shape-finding, as before.
 
@@ -279,8 +291,10 @@ curl -X POST http://127.0.0.1:8000/analyze/stream \
 
 All runtime parameters live in [`config/settings.yaml`](config/settings.yaml) and are validated via `load_settings` in [`src/schemas.py`](src/schemas.py):
 
-- **`model.mode`**: `"zero_shot"` (`yolov8s-worldv2.pt` + `mobile_sam.pt`) or `"custom"` (`models/best.pt`).
+- **`model.mode`**: `"zero_shot"` (`yolov8s-worldv2.pt` + `mobile_sam.pt`) or `"custom"` (`models/best.pt`). It applies to photos, and to videos unless `video.detector_mode` names another model.
+- **`video.detector_mode`**: `"custom"` (the shipped setting), `"zero_shot"`, or `null` (follow `model.mode`).
 - **`video.counting_mode`**: `"hybrid"` (default; runs `"bed_delta"` first and falls back to `"grapple_drop"` if bed logs are occluded), `"bed_delta"`, or `"grapple_drop"`.
+- **`video.roi_polygon_norm`**: the fixed-camera truck-bay zone; mark it with `scripts/set_roi.py`.
 - **`video.roi_profiles` & `video.active_roi_profile`**: Built-in normalized ROI presets for `landscape_side`, `portrait_side`, and `overhead`, plus fallback `roi_polygon_norm` / explicit pixel `roi_polygon`.
 - **Metric Bed Calibration (`src/geometry.py`)**: Use `calibrate_homography_from_bed_dimensions(src_points, bed_length_m, bed_width_m, pixels_per_meter=200.0)` with four measured truck-bed corner image points to compute `(homography_3x3, rectified_pixel_to_meter)` for `geometry.homography_src_points`, `geometry.homography_dst_points`, and `geometry.pixel_to_meter`.
 

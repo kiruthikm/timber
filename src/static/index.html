@@ -506,14 +506,20 @@ $("stop").addEventListener("click", async () => {
 
 document.querySelectorAll("select.roi").forEach((select) => {
   select.append(
-    el("option", {value: ""}, "Default"),
+    el("option", {value: ""}, "Configured zone (fixed camera)"),
+    el("option", {value: "auto"}, "Auto (handheld, from video shape)"),
     el("option", {value: "landscape_side"}, "Side, landscape"),
     el("option", {value: "portrait_side"}, "Side, portrait"),
     el("option", {value: "overhead"}, "Overhead"));
 });
 
 api("/health")
-  .then((data) => { $("health").textContent = `Ready · ${data.device.toUpperCase()} · ${data.mode} model`; })
+  .then((data) => {
+    const video = data.video_model_ready === false
+      ? `videos: trained model MISSING (${data.video_mode})`
+      : `videos: ${data.video_mode} model`;
+    $("health").textContent = `Ready · ${data.device.toUpperCase()} · photos: ${data.mode} model · ${video}`;
+  })
   .catch((error) => { $("health").textContent = `Model failed to load: ${error.message}`; });
 
 // Reattach if the page is reloaded while an analysis is running.

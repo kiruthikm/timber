@@ -132,7 +132,69 @@ def test_health_endpoint(tmp_path: Path) -> None:
         "device": "cpu",
         "fp16": False,
         "mode": cfg.model.mode,
+        "video_mode": cfg.model.mode,
+        "video_model_ready": True,
     }
+
+
+def test_trained_video_model_is_separate_from_the_photo_model(tmp_path: Path, monkeypatch) -> None:
+    """video.detector_mode="custom" runs videos on a second detector built for the custom mode,
+    while rear photos stay on the injected photo detector."""
+    weights = tmp_path / "best.pt"
+    weights.write_bytes(b"x")
+    cfg = _build_test_config(tmp_path)
+    cfg.model.custom_weights_path = str(weights)
+    cfg.video.detector_mode = "custom"
+
+    built: list[str] = []
+
+    def _fake_detector(config: AppConfig) -> _StubApiDetector:
+        built.append(config.model.mode)
+        return _StubApiDetector()
+
+    monkeypatch.setattr("src.api.TimberDetector", _fake_detector)
+    photo_detector = _StubApiDetector()
+    app = create_app(config=cfg, detector=photo_detector)  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        health = client.get("/health").json()
+        assert health["mode"] == "zero_shot"
+        assert health["video_mode"] == "custom"
+        assert health["video_model_ready"] is True
+        assert built == []  # /health does not load the video model
+
+        video = client.post(
+            "/analyze/video",
+            files={"file": ("clip.mp4", io.BytesIO(_encode_dummy_mp4_bytes(tmp_path)), "video/mp4")},
+        )
+        assert video.status_code == 200
+        assert built == ["custom"]
+        assert photo_detector._video_call == 0  # the photo detector was not used for the video
+
+        client.post(
+            "/analyze/video",
+            files={"file": ("clip.mp4", io.BytesIO(_encode_dummy_mp4_bytes(tmp_path)), "video/mp4")},
+        )
+        assert built == ["custom"]  # built once, then reused
+
+    # The config itself still says zero_shot for photos.
+    assert cfg.model.mode == "zero_shot"
+
+
+def test_missing_trained_video_model_gives_clear_503(tmp_path: Path) -> None:
+    """A custom video model with no weights file fails on the request with an explanation."""
+    cfg = _build_test_config(tmp_path)
+    cfg.model.custom_weights_path = str(tmp_path / "missing_best.pt")
+    cfg.video.detector_mode = "custom"
+    app = create_app(config=cfg, detector=_StubApiDetector())  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        assert client.get("/health").json()["video_model_ready"] is False
+        for url in ("/analyze/video", "/live/video"):
+            resp = client.post(
+                url,
+                files={"file": ("clip.mp4", io.BytesIO(_encode_dummy_mp4_bytes(tmp_path)), "video/mp4")},
+            )
+            assert resp.status_code == 503, url
+            assert "Trained video model not found" in resp.json()["detail"]
 
 
 def test_analyze_rear_image_endpoint_and_static_outputs(tmp_path: Path) -> None:

@@ -36,7 +36,12 @@ def test_load_default_settings() -> None:
     assert cfg.video.target_fps > 0
     assert cfg.video.clear_hold_seconds >= 0
     assert 0.0 < cfg.video.delta_iou_threshold <= 1.0
-    assert cfg.video.counting_mode == "hybrid"
+    # Videos run on the trained model and count when the grapple lets go; photos stay zero-shot.
+    assert cfg.video.counting_mode == "grapple_drop"
+    assert cfg.video.detector_mode == "custom"
+    assert cfg.model.mode == "zero_shot"
+    assert cfg.video_mode() == "custom"
+    assert cfg.uses_separate_video_model()
     assert cfg.video.active_roi_profile is None
     assert {"landscape_side", "portrait_side", "overhead"}.issubset(cfg.video.roi_profiles.keys())
     assert cfg.video.roi_profiles["portrait_side"] == [
@@ -54,6 +59,23 @@ def test_load_default_settings() -> None:
     assert 0.0 < cfg.geometry.short_length_ratio < 1.0
     assert 0.0 < cfg.geometry.thin_diameter_ratio < 1.0
     assert 0.0 < cfg.rear_audit.thin_diameter_ratio < 1.0
+
+
+def test_for_video_swaps_only_the_model_mode() -> None:
+    """for_video() returns a copy on the video model and never changes the original config."""
+    cfg = AppConfig()
+    assert cfg.video_mode() == cfg.model.mode and not cfg.uses_separate_video_model()
+    assert cfg.for_video() is cfg  # same model for both: nothing to copy
+
+    cfg.video.detector_mode = "custom"
+    video_cfg = cfg.for_video()
+    assert video_cfg is not cfg
+    assert video_cfg.model.mode == "custom"
+    assert cfg.model.mode == "zero_shot"  # photos keep their model
+    assert video_cfg.video.counting_mode == cfg.video.counting_mode
+
+    cfg.video.detector_mode = "zero_shot"  # explicitly the same as model.mode
+    assert not cfg.uses_separate_video_model()
 
 
 def test_load_settings_missing_file_raises(tmp_path: Path) -> None:
