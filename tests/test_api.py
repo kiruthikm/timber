@@ -741,6 +741,42 @@ def test_a_session_can_be_used_as_the_photo_of_a_set_and_a_checked_count_wins(tm
         assert other["session_id"] == "unused_photo" and saved["loads_updated"] == []
 
 
+def test_photo_checks_reach_the_report_and_the_set_the_photo_belongs_to(tmp_path: Path) -> None:
+    app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
+    stack = {"location": "stack", "source": "detected"}
+    marks = [{**stack, "x": 80 + 80 * i, "y": 100, "diameter_px": 48} for i in range(3)]
+
+    with TestClient(app) as client:
+        load_id = _new_load(client, sets=2)
+        # The dummy photo is a flat grey 320 x 240 picture: small, and with nothing in focus.
+        data = _upload_rear(client, "check_one", f"&load_id={load_id}&set_index=1")
+        codes = {c["code"]: c["severity"] for c in data["metadata"]["photo_checks"]}
+        assert codes["blurry"] == "retake" and codes["low_resolution"] == "note"
+
+        photo = client.get(f"/loads/{load_id}").json()["sets"][0]["photo"]
+        assert {c["code"] for c in photo["checks"]} == set(codes)
+
+        # Checking the count keeps what was said about the photo; a session used later brings it along too.
+        client.post("/corrections/rear", json={"session_id": "check_one", "marks": marks, "removed_log_ids": []})
+        assert {c["code"] for c in client.get(f"/loads/{load_id}").json()["sets"][0]["photo"]["checks"]} == set(codes)
+        _upload_rear(client, "check_two")
+        photo = client.put(f"/loads/{load_id}/sets/2/photo", json={"session_id": "check_two"}).json()["sets"][1]["photo"]
+        assert {c["code"] for c in photo["checks"]} == set(codes)
+
+
+def test_a_photo_needing_the_board_is_to_be_retaken_without_it(tmp_path: Path) -> None:
+    cfg = _build_test_config(tmp_path)
+    cfg.rear_audit.reference_marker_cm = 15.0
+    app = create_app(config=cfg, detector=_StubApiDetector())  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        data = _upload_rear(client, "needs_board")
+
+    checks = {c["code"]: c for c in data["metadata"]["photo_checks"]}
+    assert checks["board_missing"]["severity"] == "retake" and "reference board" in checks["board_missing"]["message"]
+    assert data["metadata"]["scale"]["warning"]  # the older scale warning is still there
+
+
 def test_the_new_logs_of_a_set_are_found_by_matching_the_photo_with_the_one_before(tmp_path: Path) -> None:
     app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
     stack = {"location": "stack", "source": "detected"}

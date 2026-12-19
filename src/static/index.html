@@ -69,6 +69,28 @@
   table.sets td.num { font-variant-numeric:tabular-nums; }
   table.sets .small { color:var(--muted); font-size:12px; }
   .volume input[type=number] { font:inherit; width:90px; padding:6px; border:1px solid var(--line); border-radius:6px; }
+  .table-wrap { overflow-x:auto; }
+  .check { border:1px solid; border-radius:6px; padding:10px 12px; margin-bottom:12px; }
+  .check ul { margin:6px 0 0 18px; padding:0; }
+  .check .small { font-size:13px; margin-top:6px; }
+  .check.retake { background:#fde2e0; border-color:#e07a72; color:#7d1d15; }
+  .check.note { background:var(--warn-bg); border-color:var(--warn-line); }
+  .check.good { background:#d9f2e0; border-color:#8fcca2; color:#1b6b34; }
+  .chip.retake { background:#fde2e0; color:var(--bad); }
+  table.sets .retake-note { color:var(--bad); font-size:12px; }
+  @media (max-width:600px) {
+    header { padding:12px 16px; flex-wrap:wrap; }
+    main { padding:14px 10px 40px; }
+    button, select, input[type=text], input[type=number] { min-height:44px; font-size:16px; }
+    nav button { flex:1 1 45%; }
+    /* On a phone each set is a card, with its cells stacked and labelled. */
+    table.sets, table.sets tbody, table.sets tr, table.sets td { display:block; width:100%; }
+    table.sets thead { display:none; }
+    table.sets tr { border:1px solid var(--line); border-radius:8px; margin-bottom:10px; padding:6px 10px; }
+    table.sets td { border:none; padding:6px 0; }
+    table.sets td::before { content:attr(data-label); display:block; font-size:12px; color:var(--muted); }
+    table.sets input[type=file] { max-width:100%; }
+  }
 </style>
 </head>
 <body>
@@ -191,6 +213,25 @@ const stat = (value, label) => el("div", {class: "stat"}, el("b", {}, String(val
 const warn = (text) => el("div", {class: "warn"}, text);
 const picture = (src, alt) => el("a", {href: src, target: "_blank"}, el("img", {class: "full", src, alt}));
 
+// What to fix in a photo (blur, darkness, cut-off stack, no board), from the server's photo checks.
+const CHECK_LABELS = {blurry: "blurry", too_dark: "too dark", stack_cut_off: "stack cut off", board_missing: "no board",
+  board_tilted: "board tilted", glare: "glare", low_resolution: "low resolution", logs_small: "logs small"};
+const needsRetake = (checks) => (checks || []).some((check) => check.severity === "retake");
+function photoChecksNode(checks) {
+  const retake = (checks || []).filter((check) => check.severity === "retake");
+  const notes = (checks || []).filter((check) => check.severity !== "retake");
+  if (!retake.length && !notes.length) return el("div", {class: "check good"}, "No photo problems found (blur, darkness, cut-off stack).");
+  const parts = [];
+  if (retake.length) {
+    parts.push(el("b", {}, "Retake this photo"), el("ul", {}, ...retake.map((check) => el("li", {}, check.message))));
+  }
+  if (notes.length) {
+    parts.push(el("div", {class: "small"}, retake.length ? "Also worth knowing:" : "Worth knowing:"),
+      el("ul", {}, ...notes.map((check) => el("li", {}, check.message))));
+  }
+  return el("div", {class: `check ${retake.length ? "retake" : "note"}`}, ...parts);
+}
+
 async function api(url, options) {
   const response = await fetch(url, options);
   const body = await response.json().catch(() => null);
@@ -255,6 +296,7 @@ function rearResultNodes(data, onSaved) {
   const methods = data.metadata.detection_method;
   const shapeOnly = methods.total - methods.primary;
   const nodes = [warn("Draft count. Check it on the photo below, then save the checked count.")];
+  if (data.metadata.photo_checks) nodes.unshift(photoChecksNode(data.metadata.photo_checks));
   const skipped = data.metadata.model_skipped;
   if (skipped) {
     nodes.push(warn("The AI model did not run because this computer is low on memory. Every mark comes from "
@@ -693,22 +735,28 @@ function loadView(data, actions) {
     const saveCount = el("button", {type: "button"}, "Save");
     saveCount.addEventListener("click", () => actions.saveVideo(set.index, countBox.value));
     const photoBox = el("input", {type: "file", accept: "image/*", "aria-label": `Photo, set ${set.index}`});
-    const sendPhoto = el("button", {type: "button"}, set.photo ? "Retake" : "Count photo");
+    const retake = set.photo ? (set.photo.checks || []).filter((check) => check.severity === "retake") : [];
+    const sendPhoto = el("button", retake.length ? {type: "button", class: "primary"} : {type: "button"},
+      set.photo ? "Retake" : "Count photo");
     sendPhoto.addEventListener("click", () => actions.uploadPhoto(set.index, photoBox));
     const photoNote = set.photo
       ? el("div", {class: "small"}, `${set.photo.count} logs in the photo · ${set.photo.checked ? "checked" : "draft, not checked yet"}`)
       : el("div", {class: "small"}, "no photo yet");
+    const photoProblem = retake.length
+      ? el("div", {class: "retake-note", title: retake.map((check) => check.message).join(" ")},
+        `Retake: ${retake.map((check) => CHECK_LABELS[check.code] || check.code).join(", ")}`)
+      : "";
     const newVolume = result.photo_new_volume_cft === null || result.photo_new_volume_cft === undefined
       ? "" : ` · ${result.photo_new_volume_cft.toFixed(1)} cft`;
     return el("tr", {},
-      el("td", {}, String(set.index)),
-      el("td", {}, countBox, " ", saveCount,
+      el("td", {"data-label": "Set"}, String(set.index)),
+      el("td", {"data-label": "Bay camera count"}, countBox, " ", saveCount,
         set.video && set.video.source === "session" ? el("div", {class: "small"}, "from a video analysis") : ""),
-      el("td", {}, photoBox, " ", sendPhoto, photoNote),
-      el("td", {class: "num"}, result.photo_new_count === null || result.photo_new_count === undefined
+      el("td", {"data-label": "Phone photo"}, photoBox, " ", sendPhoto, photoNote, photoProblem),
+      el("td", {class: "num", "data-label": "New in this set"}, result.photo_new_count === null || result.photo_new_count === undefined
         ? "–" : `${result.photo_new_count}${newVolume}`, ...newLogsNote(result, set)),
-      el("td", {class: "num"}, signed(result.difference)),
-      el("td", {}, chip(result.status || "empty", SET_STATUS), el("div", {class: "small"}, result.message || "")));
+      el("td", {class: "num", "data-label": "Photo − camera"}, signed(result.difference)),
+      el("td", {"data-label": "Status"}, chip(result.status || "empty", SET_STATUS), el("div", {class: "small"}, result.message || "")));
   });
   const addSet = el("button", {type: "button"}, "Add next set");
   addSet.addEventListener("click", () => actions.addSet());
@@ -719,7 +767,7 @@ function loadView(data, actions) {
       el("div", {class: "stats"},
         stat(report.photo_total, "logs by phone photo"), stat(report.video_total, "logs by bay camera"),
         stat(signed(report.difference), "photo − camera"), stat(volume, "cft by photo")),
-      data.sets.length ? el("table", {class: "sets"}, el("thead", {}, head), el("tbody", {}, ...rows))
+      data.sets.length ? el("div", {class: "table-wrap"}, el("table", {class: "sets"}, el("thead", {}, head), el("tbody", {}, ...rows)))
         : el("p", {class: "hint"}, "No sets yet. Add the first set when loading starts."),
       el("div", {class: "row", style: "margin-top:12px"}, addSet,
         el("span", {class: "hint", style: "margin:0"}, data.photo_scope === "cumulative"
@@ -809,9 +857,9 @@ function renderLoadList() {
       el("td", {}, open));
   });
   $("load-list").replaceChildren(loadRows.length
-    ? el("div", {class: "card"}, el("table", {class: "loads"},
+    ? el("div", {class: "card"}, el("div", {class: "table-wrap"}, el("table", {class: "loads"},
       el("thead", {}, el("tr", {}, ...["Truck", "Started", "Sets", "Logs", "Status", ""].map((name) => el("th", {}, name)))),
-      el("tbody", {}, ...rows)))
+      el("tbody", {}, ...rows))))
     : el("p", {class: "hint"}, "No loads yet."));
 }
 
@@ -858,10 +906,15 @@ function loadActions(id) {
           + `${index}. Take the photo again from behind the truck.`));
         return;
       }
+      const retake = needsRetake(data.metadata.photo_checks);
       $("load-photo").replaceChildren(
-        el("h3", {}, `Set ${index}: check the photo count`),
-        warn(`Attached to set ${index} as a draft. Fix any wrong marks, then save the checked count to confirm it.`),
+        el("h3", {}, retake ? `Set ${index}: retake this photo` : `Set ${index}: check the photo count`),
+        warn(retake
+          ? `Attached to set ${index} as a draft, but the photo has a problem. Take it again if the truck is still here; `
+            + "otherwise fix the marks and save the checked count."
+          : `Attached to set ${index} as a draft. Fix any wrong marks, then save the checked count to confirm it.`),
         ...rearResultNodes(data, () => refreshLoads()));
+      $("load-photo").scrollIntoView({behavior: "smooth", block: "start"});
       await refreshLoads();
     }),
   };

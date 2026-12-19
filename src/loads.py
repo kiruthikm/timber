@@ -28,6 +28,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
+from src.photo_quality import PhotoCheck
+
 MAX_SETS = 200
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
 _PLATE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 -]{0,19}$")
@@ -61,6 +63,7 @@ class SetPhoto(BaseModel):
     volume_cft: Optional[float] = Field(default=None, ge=0.0)
     checked: bool = False  # True once a person has saved the checked count for this photo
     scale_source: Optional[str] = None
+    checks: list[PhotoCheck] = Field(default_factory=list)  # what was wrong with the photo itself (blur, dark, ...)
 
 
 class SetMatch(BaseModel):

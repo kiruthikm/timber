@@ -17,6 +17,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from src.detector import DetectionOutput, TimberDetector, is_out_of_memory
 from src.geometry import classify_batch_sizes, estimate_circle_diameter_px
 from src.schemas import AppConfig, RearAuditReport, RearLogRecord, SizeFlag
+from src.photo_quality import check_photo
 from src.reference_board import BoardScale, find_board_scale
 from src.volume import LoadVolume, estimate_load_volume
 
@@ -1518,6 +1519,13 @@ class RearAuditPipeline:
                 "The reference board was not found in this photo"
                 + ("; the camera setup scale is used instead." if px_to_cm is not None else ".")
             )
+        photo_checks = check_photo(
+            image_bgr,
+            [(c.center_xy[0], c.center_xy[1], c.diameter_px) for c in stack_candidates],
+            board=board,
+            board_expected=rear_cfg.reference_marker_cm is not None and bool(stack_candidates),
+            has_other_scale=rear_cfg.pixel_to_cm is not None,
+        )
         log_length_m = rear_cfg.log_length_m
         volume: Optional[LoadVolume] = None
         if px_to_cm is not None and log_length_m is not None and stack_candidates:
@@ -1593,6 +1601,8 @@ class RearAuditPipeline:
                 "model_skipped": self.model_skipped,
                 "looks_like_stack": looks_like_stack,
                 "stack_rejected": stack_rejected,
+                # What to fix if the photo should be taken again (blur, dark, cut off, no board).
+                "photo_checks": [] if stack_rejected else [check.model_dump() for check in photo_checks],
                 "primary_raw_count": primary_raw_count,
                 "primary_filtered_count": primary_filtered_count,
                 "hybrid_fallback_used": fallback_used,

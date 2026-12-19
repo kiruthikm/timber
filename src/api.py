@@ -38,6 +38,7 @@ from src.loads import (
     read_json,
     summarize_load,
 )
+from src.photo_quality import PhotoCheck
 from src.rear_audit import RearAuditPipeline, load_image_bgr
 from src.schemas import AppConfig, RearAuditReport, TruckSessionReport, load_settings
 from src.tag_reader import TagReaderPipeline, TagReadReport
@@ -391,6 +392,14 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"That load has no set {set_index}.") from None
         return load_id, set_index
 
+    def photo_checks_of(report: Optional[dict[str, Any]]) -> list[PhotoCheck]:
+        """The photo-quality checks saved with a rear report (none for an older report)."""
+        found = ((report or {}).get("metadata") or {}).get("photo_checks") or []
+        try:
+            return [PhotoCheck.model_validate(item) for item in found]
+        except ValueError:
+            return []
+
     def photo_from_session(session_id: str) -> SetPhoto:
         """The count of a rear photo session: the checked count if one was saved, else the draft."""
         outputs_root = _resolve_outputs_dir(get_config(fastapi_app))
@@ -406,6 +415,7 @@ def create_app(
                 volume_cft=volume.get("total_cft"),
                 checked=True,
                 scale_source=checked.get("scale_source"),
+                checks=photo_checks_of(report),
             )
         assert report is not None
         scale = (report.get("metadata") or {}).get("scale") or {}
@@ -415,6 +425,7 @@ def create_app(
             volume_cft=report.get("total_volume_cft"),
             checked=False,
             scale_source=scale.get("source"),
+            checks=photo_checks_of(report),
         )
 
     def refresh_matches(load_id: str) -> None:
@@ -575,6 +586,7 @@ def create_app(
                         volume_cft=report.total_volume_cft,
                         checked=False,
                         scale_source=(report.metadata.get("scale") or {}).get("source"),
+                        checks=[PhotoCheck.model_validate(c) for c in report.metadata.get("photo_checks") or []],
                     ),
                 )
                 await run_in_threadpool(refresh_matches, target[0])

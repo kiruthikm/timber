@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from src.photo_quality import PhotoCheck
 from src.loads import (
     Load,
     LoadNotFound,
@@ -237,6 +238,20 @@ def test_set_only_photos_never_use_a_match() -> None:
 
     assert summarize_load(load).sets[1].new_by is None
     assert summarize_load(load).sets[1].photo_new_count == 12
+
+
+def test_a_photos_quality_checks_are_kept_when_its_count_is_checked(tmp_path: Path) -> None:
+    store = LoadStore(tmp_path)
+    load = store.create("A1")
+    store.add_set(load.load_id)
+    blurry = PhotoCheck(code="blurry", severity="retake", message="The photo is blurry.")
+    store.set_photo(load.load_id, 1, SetPhoto(session_id="one", count=10, checks=[blurry]))
+    assert SetPhoto(session_id="two", count=1).checks == []  # older saved loads have none
+
+    store.update_photo_by_session("one", 11, 120.0, checked=True)
+
+    photo = store.get(load.load_id).sets[0].photo
+    assert photo.count == 11 and photo.checks == [blurry]
 
 
 def test_replacing_a_photo_drops_its_stored_match(tmp_path: Path) -> None:

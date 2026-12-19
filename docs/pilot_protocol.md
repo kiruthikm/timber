@@ -35,7 +35,7 @@ Write these three down and use them for every pilot truck. Change one only betwe
 1. Make a folder `data/pilot/<plate>_<date>/` (it is not saved to git) and keep the files in it.
 2. **During every set**, count the logs loaded by hand and write the number down. On the first two trucks two people count separately and compare afterwards.
 3. Let the camera record the set to a file.
-4. After the set, take the phone photo, two shots if you can, and keep the sharper one. Write on the sheet where the board was and how long the photo took.
+4. After the set, take the phone photo, two shots if you can, and keep the sharper one. Write on the sheet where the board was and how long the photo took. When a photo goes through the page, a red *Retake this photo* panel means it is blurry, too dark, cut off, or has no usable board: retake it while the truck is still there, and note on the sheet how often that happened. The limits are rough, so also note any photo the page passed that you think is poor.
 5. Fill in `sheet.csv` (`python scripts/pilot_intake.py --template` prints the layout):
 
    ```
