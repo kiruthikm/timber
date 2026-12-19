@@ -29,6 +29,7 @@ from src.detector import (
     is_out_of_memory,
 )
 from src.live import LiveSession
+from src.load_matching import refresh_load_matches
 from src.loads import (
     LoadNotFound,
     LoadStore,
@@ -416,6 +417,20 @@ def create_app(
             scale_source=scale.get("source"),
         )
 
+    def refresh_matches(load_id: str) -> None:
+        """Match the new photo's logs with the photo before it; never fails the request."""
+        cfg = get_config(fastapi_app)
+        try:
+            refresh_load_matches(
+                fastapi_app.state.loads,
+                load_id,
+                _resolve_outputs_dir(cfg),
+                cfg.rear_audit,
+                cfg.loads.match_photos,
+            )
+        except (LoadNotFound, SetNotFound, ValueError, OSError):
+            logger.warning("Could not match the photos of load %s", load_id, exc_info=True)
+
     def attach_video(target: Optional[tuple[str, int]], report: TruckSessionReport) -> None:
         """Record a finished video analysis as a set's bay-camera count; never fails the analysis."""
         if target is None:
@@ -562,6 +577,7 @@ def create_app(
                         scale_source=(report.metadata.get("scale") or {}).get("source"),
                     ),
                 )
+                await run_in_threadpool(refresh_matches, target[0])
             payload["load"] = {"load_id": target[0], "set_index": target[1], "attached": attached}
         return payload
 
@@ -589,6 +605,8 @@ def create_app(
             correction.session_id, int(result["total"]), volume.get("total_cft"), checked=True
         )
         result["loads_updated"] = [{"load_id": lid, "set_index": idx} for lid, idx in updated]
+        for load_id in dict.fromkeys(lid for lid, _ in updated):
+            refresh_matches(load_id)  # the checked logs may match the earlier photo differently
         return result
 
     @fastapi_app.post("/loads")
@@ -668,12 +686,13 @@ def create_app(
         """Use an analysed rear photo as the photo of a set."""
         photo = photo_from_session(request.session_id)
         try:
-            load = fastapi_app.state.loads.set_photo(load_id, index, photo)
+            fastapi_app.state.loads.set_photo(load_id, index, photo)
         except LoadNotFound:
             raise HTTPException(status_code=404, detail="No load with this id.") from None
         except SetNotFound:
             raise HTTPException(status_code=404, detail=f"That load has no set {index}.") from None
-        return load_payload(load)
+        refresh_matches(load_id)
+        return load_payload(fastapi_app.state.loads.get(load_id))
 
     @fastapi_app.post("/analyze/stream")
     async def analyze_stream(payload: StreamAnalyzeRequest) -> dict[str, Any]:

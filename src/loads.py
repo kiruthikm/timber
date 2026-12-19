@@ -8,7 +8,10 @@ set that was missed, double counted or mis-photographed shows up while the truck
 A photo can show the whole stack so far (``cumulative``, the usual case: set 3's photo also
 shows the logs of sets 1 and 2) or only the logs of its own set (``set_only``). With cumulative
 photos the logs new in a set are the photo's count minus the count in the previous photo. That
-is a subtraction of counts: it does not check *which* logs are new.
+is a subtraction of counts, and it cannot tell a missed log from a new one. When the logs of the
+two photos have been matched one by one (``src/load_matching.py`` does that and stores a
+``SetMatch`` on the set) and the match is trustworthy, the matched count of new logs is used
+instead, and older logs that can no longer be found are reported.
 """
 
 from __future__ import annotations
@@ -60,12 +63,42 @@ class SetPhoto(BaseModel):
     scale_source: Optional[str] = None
 
 
+class SetMatch(BaseModel):
+    """The logs of a set's photo matched one by one with the logs of the photo before it."""
+
+    session_id: str  # this set's photo
+    previous_session_id: str  # the earlier photo it was lined up with
+    count: int  # logs in this photo when matched
+    previous_count: int  # logs in the earlier photo when matched
+    signature: str = ""  # the log positions of both photos; another signature means match again
+    method: str  # how the photos were lined up: identity, board, features or pattern
+    confident: bool
+    matched: int
+    new: int
+    lost: int
+    median_offset: Optional[float] = None
+    notes: list[str] = Field(default_factory=list)
+    new_logs: list[tuple[float, float, float]] = Field(default_factory=list)  # x, y, diameter in this photo
+    lost_logs: list[tuple[float, float, float]] = Field(default_factory=list)  # where earlier logs not found would sit
+    overlay: Optional[str] = None  # this photo with the new logs marked, relative to the outputs folder
+
+    def applies_to(self, photo: SetPhoto, previous_session_id: str, previous_count: int) -> bool:
+        """Still describes these two photos (neither was replaced or recounted since)."""
+        return (
+            self.session_id == photo.session_id
+            and self.previous_session_id == previous_session_id
+            and self.count == photo.count
+            and self.previous_count == previous_count
+        )
+
+
 class LoadSet(BaseModel):
     """One round of loading."""
 
     index: int = Field(ge=1, le=MAX_SETS)
     video: Optional[SetVideo] = None
     photo: Optional[SetPhoto] = None
+    match: Optional[SetMatch] = None  # this photo against the one before it (cumulative loads)
 
 
 class Load(BaseModel):
@@ -92,6 +125,12 @@ class SetResult(BaseModel):
     allowed_difference: Optional[int] = None
     covers: list[int] = Field(default_factory=list)  # set numbers compared together
     photo_checked: bool = False
+    # How the new-log count was found: "match" (logs matched one by one with the earlier photo) or
+    # "subtraction" (this photo's count minus the earlier photo's); None for the first photo.
+    new_by: Optional[Literal["match", "subtraction"]] = None
+    new_by_subtraction: Optional[int] = None  # what subtraction would have said, when matching was used
+    lost_count: Optional[int] = None  # earlier logs not found again in this photo
+    match_method: Optional[str] = None
     message: str = ""
 
 
@@ -128,6 +167,8 @@ def summarize_load(load: Load, tolerance_logs: int = 1, tolerance_pct: float = 5
     results: list[SetResult] = []
     previous_count = 0
     previous_volume: Optional[float] = 0.0
+    previous_session: Optional[str] = None  # the photo before this one (cumulative loads)
+    earlier_count = 0
     pending: list[LoadSet] = []  # sets since the last photo, no photo of their own
     photo_total = 0
     video_total = 0
@@ -162,13 +203,30 @@ def summarize_load(load: Load, tolerance_logs: int = 1, tolerance_pct: float = 5
 
         saw_photo = True
         count = item.photo.count
+        new_by: Optional[str] = None
+        by_subtraction: Optional[int] = None
+        lost_count: Optional[int] = None
+        match_method: Optional[str] = None
+        match_note = ""
         if cumulative:
             new_count = count - previous_count
+            if previous_session is not None:
+                new_by = "subtraction"
+                found = item.match
+                if found is not None and found.applies_to(item.photo, previous_session, previous_count):
+                    match_method = found.method
+                    if found.confident:
+                        by_subtraction, new_count = new_count, found.new
+                        lost_count = found.lost
+                        new_by = "match"
+                    else:
+                        match_note = " The logs of the two photos could not be matched reliably, so the counts were subtracted."
             volume = item.photo.volume_cft
             new_volume = (
                 None if volume is None or previous_volume is None else round(max(0.0, volume - previous_volume), 3)
             )
-            previous_count, previous_volume = count, volume
+            earlier_count = previous_count
+            previous_count, previous_volume, previous_session = count, volume, item.photo.session_id
             photo_total = count
             volume_total = volume
             volume_complete = volume is not None
@@ -189,7 +247,26 @@ def summarize_load(load: Load, tolerance_logs: int = 1, tolerance_pct: float = 5
             photo_new_volume_cft=new_volume,
             photo_checked=item.photo.checked,
             covers=group_indexes,
+            new_by=new_by,
+            new_by_subtraction=by_subtraction,
+            lost_count=lost_count,
+            match_method=match_method,
         )
+        lost_note = ""
+        if lost_count:
+            lost_note = f" {lost_count} log(s) of the earlier photo were not found again in this one."
+            allowed_lost = _allowed(earlier_count, tolerance_logs, tolerance_pct)
+            if lost_count > allowed_lost:
+                results.append(
+                    SetResult(
+                        **base,
+                        status="check_photo",
+                        video_count=video,
+                        message=f"{lost_count} logs of the earlier photo (allowed {allowed_lost}) cannot be found in "
+                        "this photo: a log was missed here, wrongly counted in the earlier photo, or taken off.",
+                    )
+                )
+                continue
         if new_count < 0:
             results.append(
                 SetResult(
@@ -207,7 +284,9 @@ def summarize_load(load: Load, tolerance_logs: int = 1, tolerance_pct: float = 5
                     **base,
                     status="no_video",
                     video_count=video,
-                    message="No bay-camera count for this set, so the photo count cannot be cross-checked.",
+                    message="No bay-camera count for this set, so the photo count cannot be cross-checked."
+                    + lost_note
+                    + match_note,
                 )
             )
             continue
@@ -225,10 +304,14 @@ def summarize_load(load: Load, tolerance_logs: int = 1, tolerance_pct: float = 5
                 difference=difference,
                 allowed_difference=allowed,
                 message=(
-                    f"Photo shows {new_count} new, camera counted {expected_video}{spans}."
-                    if agrees
-                    else f"Photo shows {new_count} new but the camera counted {expected_video}{spans}: "
-                    f"{abs(difference)} {'more' if difference > 0 else 'fewer'} in the photo (allowed {allowed})."
+                    (
+                        f"Photo shows {new_count} new, camera counted {expected_video}{spans}."
+                        if agrees
+                        else f"Photo shows {new_count} new but the camera counted {expected_video}{spans}: "
+                        f"{abs(difference)} {'more' if difference > 0 else 'fewer'} in the photo (allowed {allowed})."
+                    )
+                    + lost_note
+                    + match_note
                 ),
             )
         )
@@ -382,7 +465,15 @@ class LoadStore:
         return self._update_set(load_id, index, lambda item: setattr(item, "video", video))
 
     def set_photo(self, load_id: str, index: int, photo: SetPhoto) -> Load:
-        return self._update_set(load_id, index, lambda item: setattr(item, "photo", photo))
+        def change(item: LoadSet) -> None:
+            item.photo = photo
+            item.match = None  # it described the old photo
+
+        return self._update_set(load_id, index, change)
+
+    def set_match(self, load_id: str, index: int, match: Optional[SetMatch]) -> Load:
+        """Store (or clear) how this set's photo matched the photo before it."""
+        return self._update_set(load_id, index, lambda item: setattr(item, "match", match))
 
     def update_photo_by_session(
         self, session_id: str, count: int, volume_cft: Optional[float], checked: bool

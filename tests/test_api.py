@@ -741,6 +741,61 @@ def test_a_session_can_be_used_as_the_photo_of_a_set_and_a_checked_count_wins(tm
         assert other["session_id"] == "unused_photo" and saved["loads_updated"] == []
 
 
+def test_the_new_logs_of_a_set_are_found_by_matching_the_photo_with_the_one_before(tmp_path: Path) -> None:
+    app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
+    stack = {"location": "stack", "source": "detected"}
+    # 3 x 3 logs in the first photo; the second shows the same nine and two new ones on the right.
+    first = [{**stack, "x": 50 + 60 * c, "y": 50 + 60 * r, "diameter_px": 52} for r in range(3) for c in range(3)]
+    new = [{**stack, "x": 50 + 60 * 3, "y": 50 + 60 * r, "diameter_px": 52} for r in range(2)]
+    second = first[:-1] + new  # one old log hidden in the second photo, two new ones: 10 logs
+
+    with TestClient(app) as client:
+        load_id = _new_load(client, sets=2)
+        for session, marks in (("match_one", first), ("match_two", second)):
+            _upload_rear(client, session)
+            saved = client.post("/corrections/rear", json={"session_id": session, "marks": marks, "removed_log_ids": []})
+            assert saved.status_code == 200, saved.text
+        client.put(f"/loads/{load_id}/sets/1/photo", json={"session_id": "match_one"})
+        data = client.put(f"/loads/{load_id}/sets/2/photo", json={"session_id": "match_two"}).json()
+        client.put(f"/loads/{load_id}/sets/2/video", json={"count": 2})
+
+        found = data["sets"][1]["match"]
+        assert found["confident"] and (found["matched"], found["new"], found["lost"]) == (8, 2, 1)
+        assert [round(x) for x, _, _ in found["new_logs"]] == [230, 230]
+        assert client.get(f"/outputs/{found['overlay']}").status_code == 200
+
+        report = client.get(f"/loads/{load_id}").json()["report"]
+        second_set = report["sets"][1]
+        # Subtracting the counts would say 1 new log (10 - 9); matching finds the 2 that really are new.
+        assert second_set["new_by"] == "match" and second_set["new_by_subtraction"] == 1
+        assert second_set["photo_new_count"] == 2 and second_set["lost_count"] == 1
+        assert second_set["status"] == "ok"
+
+        # Saving a correction on the second photo matches it again against the first.
+        client.post("/corrections/rear", json={"session_id": "match_two", "marks": second[:-1], "removed_log_ids": []})
+        again = client.get(f"/loads/{load_id}").json()
+        assert again["sets"][1]["match"]["new"] == 1 and again["report"]["sets"][1]["photo_new_count"] == 1
+
+
+def test_matching_can_be_switched_off_so_that_counts_are_subtracted(tmp_path: Path) -> None:
+    cfg = _build_test_config(tmp_path)
+    cfg.loads.match_photos = False
+    app = create_app(config=cfg, detector=_StubApiDetector())  # type: ignore[arg-type]
+    stack = {"location": "stack", "source": "detected"}
+    marks = [{**stack, "x": 50 + 60 * c, "y": 50 + 60 * r, "diameter_px": 52} for r in range(3) for c in range(3)]
+
+    with TestClient(app) as client:
+        load_id = _new_load(client, sets=2)
+        for session in ("off_one", "off_two"):
+            _upload_rear(client, session)
+            client.post("/corrections/rear", json={"session_id": session, "marks": marks, "removed_log_ids": []})
+        client.put(f"/loads/{load_id}/sets/1/photo", json={"session_id": "off_one"})
+        data = client.put(f"/loads/{load_id}/sets/2/photo", json={"session_id": "off_two"}).json()
+
+        assert data["sets"][1]["match"] is None
+        assert data["report"]["sets"][1]["new_by"] == "subtraction"
+
+
 def test_a_photo_that_is_not_a_log_stack_is_not_attached_to_a_set(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("src.rear_audit._looks_like_log_stack", lambda candidates: False)
 

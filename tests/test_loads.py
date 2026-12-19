@@ -11,6 +11,7 @@ from src.loads import (
     LoadNotFound,
     LoadSet,
     LoadStore,
+    SetMatch,
     SetNotFound,
     SetPhoto,
     SetVideo,
@@ -130,6 +131,134 @@ def test_sets_are_compared_in_set_order_whatever_order_they_were_stored() -> Non
     report = summarize_load(_load([_set(2, 12, 22), _set(1, 10, 10)]))
     assert [r.index for r in report.sets] == [1, 2]
     assert [r.photo_new_count for r in report.sets] == [10, 12]
+
+
+def _match(index: int, previous: int, count: int, new: int, lost: int, confident: bool = True) -> SetMatch:
+    """A stored match of set ``index``'s photo against the photo of the set before it."""
+    return SetMatch(
+        session_id=f"s{index}",
+        previous_session_id=f"s{previous}",
+        count=count,
+        previous_count=0,  # filled in by _matched
+        method="features",
+        confident=confident,
+        matched=count - new,
+        new=new,
+        lost=lost,
+    )
+
+
+def _matched(sets: list[LoadSet], *matches: tuple[int, int, int, int, bool]) -> Load:
+    """A load whose sets carry matches: ``(set, previous set, new, lost, confident)``."""
+    by_index = {s.index: s for s in sets}
+    for index, previous, new, lost, confident in matches:
+        count, earlier = by_index[index].photo.count, by_index[previous].photo.count
+        found = _match(index, previous, count, new, lost, confident)
+        by_index[index].match = found.model_copy(update={"previous_count": earlier})
+    return _load(sets)
+
+
+def test_matched_new_logs_replace_the_difference_of_counts() -> None:
+    # Subtraction says 2 new (22 - 20), but one old log was missed in photo 2 and 3 logs are new.
+    load = _matched([_set(1, 20, 20), _set(2, 3, 22)], (2, 1, 3, 1, True))
+
+    second = summarize_load(load).sets[1]
+
+    assert second.photo_new_count == 3 and second.new_by == "match" and second.new_by_subtraction == 2
+    assert second.lost_count == 1 and second.match_method == "features"
+    assert second.status == "ok"  # 3 new against the camera's 3
+    assert "1 log(s) of the earlier photo were not found again" in second.message
+
+
+def test_without_a_match_the_counts_are_subtracted() -> None:
+    report = summarize_load(_load([_set(1, 20, 20), _set(2, 2, 22)]))
+
+    assert report.sets[0].new_by is None  # nothing to match the first photo against
+    assert report.sets[1].new_by == "subtraction" and report.sets[1].photo_new_count == 2
+    assert report.sets[1].new_by_subtraction is None and report.sets[1].lost_count is None
+
+
+def test_an_untrusted_match_is_ignored_and_says_so() -> None:
+    load = _matched([_set(1, 20, 20), _set(2, 2, 22)], (2, 1, 9, 7, False))
+
+    second = summarize_load(load).sets[1]
+
+    assert second.new_by == "subtraction" and second.photo_new_count == 2 and second.status == "ok"
+    assert second.match_method == "features" and second.lost_count is None
+    assert "could not be matched reliably" in second.message
+
+
+def test_a_match_is_ignored_once_a_photo_was_replaced_or_recounted() -> None:
+    matched = _matched([_set(1, 20, 20), _set(2, 3, 22)], (2, 1, 3, 1, True))
+    assert summarize_load(matched).sets[1].new_by == "match"
+
+    recounted = _matched([_set(1, 20, 20), _set(2, 3, 22)], (2, 1, 3, 1, True))
+    recounted.sets[0].photo = recounted.sets[0].photo.model_copy(update={"count": 21})  # earlier photo checked
+    assert summarize_load(recounted).sets[1].new_by == "subtraction"
+
+    replaced = _matched([_set(1, 20, 20), _set(2, 3, 22)], (2, 1, 3, 1, True))
+    replaced.sets[1].photo = replaced.sets[1].photo.model_copy(update={"session_id": "another"})
+    assert summarize_load(replaced).sets[1].new_by == "subtraction"
+
+
+def test_many_older_logs_missing_from_the_new_photo_is_flagged_even_when_the_counts_agree() -> None:
+    # 40 logs before; the new photo has 40 + 5 - 5: five new, but five old ones cannot be found.
+    load = _matched([_set(1, 40, 40), _set(2, 5, 40)], (2, 1, 5, 5, True))
+
+    second = summarize_load(load).sets[1]
+
+    assert second.status == "check_photo" and second.lost_count == 5
+    assert "5 logs of the earlier photo (allowed 2)" in second.message
+    assert summarize_load(load).status == "needs_review"
+
+
+def test_a_few_lost_logs_within_the_tolerance_are_only_noted() -> None:
+    load = _matched([_set(1, 40, 40), _set(2, 5, 46)], (2, 1, 8, 2, True))
+    load.sets[1].video = SetVideo(count=8)
+
+    second = summarize_load(load).sets[1]
+
+    assert second.status == "ok" and second.photo_new_count == 8 and second.lost_count == 2
+    assert "2 log(s) of the earlier photo were not found again" in second.message
+
+
+def test_a_photo_after_a_gap_is_matched_against_the_last_photo_not_the_set_before() -> None:
+    # Set 2 has no photo; set 3's photo was matched against set 1's.
+    load = _matched([_set(1, 10, 10), _set(2, 12, None), _set(3, 8, 30)], (3, 1, 20, 0, True))
+
+    third = summarize_load(load).sets[2]
+
+    assert third.new_by == "match" and third.photo_new_count == 20 and third.covers == [2, 3]
+
+
+def test_set_only_photos_never_use_a_match() -> None:
+    load = _matched([_set(1, 10, 10), _set(2, 12, 12)], (2, 1, 1, 0, True))
+    load.photo_scope = "set_only"
+
+    assert summarize_load(load).sets[1].new_by is None
+    assert summarize_load(load).sets[1].photo_new_count == 12
+
+
+def test_replacing_a_photo_drops_its_stored_match(tmp_path: Path) -> None:
+    store = LoadStore(tmp_path)
+    load = store.create("A1")
+    store.add_set(load.load_id)
+    store.add_set(load.load_id)
+    store.set_photo(load.load_id, 1, SetPhoto(session_id="one", count=10))
+    store.set_photo(load.load_id, 2, SetPhoto(session_id="two", count=12))
+    found = SetMatch(
+        session_id="two", previous_session_id="one", count=12, previous_count=10, method="pattern",
+        confident=True, matched=10, new=2, lost=0, new_logs=[(1.0, 2.0, 3.0)],
+    )
+    store.set_match(load.load_id, 2, found)
+    assert store.get(load.load_id).sets[1].match == found
+
+    store.set_photo(load.load_id, 2, SetPhoto(session_id="two", count=12))
+
+    assert store.get(load.load_id).sets[1].match is None
+    store.set_match(load.load_id, 2, found)
+    store.set_match(load.load_id, 2, None)
+    assert store.get(load.load_id).sets[1].match is None
 
 
 def test_the_store_creates_numbers_and_saves_sets(tmp_path: Path) -> None:

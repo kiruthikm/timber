@@ -660,6 +660,26 @@ const SET_STATUS = {ok: "agree", mismatch: "check", check_photo: "check photo", 
 const chip = (status, labels) => el("span", {class: `chip ${status}`}, labels[status] || status);
 const signed = (n) => (n === null || n === undefined ? "–" : n > 0 ? `+${n}` : String(n));
 
+// How a set's new-log count was found, and the picture that shows which logs are new.
+function newLogsNote(result, set) {
+  const notes = [];
+  if (result.new_by === "match") {
+    const by = result.new_by_subtraction;
+    notes.push(el("div", {class: "small"}, "found by matching the logs of the two photos"
+      + (by !== null && by !== undefined && by !== result.photo_new_count ? ` (subtracting counts gives ${by})` : "")));
+  } else if (result.new_by === "subtraction") {
+    notes.push(el("div", {class: "small"}, "counts subtracted"));
+  }
+  if (result.lost_count) {
+    notes.push(el("div", {class: "small"}, `${result.lost_count} earlier log(s) not found again`));
+  }
+  if (set.match && set.match.overlay) {
+    notes.push(el("div", {class: "small"}, el("a", {href: `/outputs/${set.match.overlay}`, target: "_blank"},
+      "see which logs are new")));
+  }
+  return notes;
+}
+
 function loadView(data, actions) {
   const report = data.report;
   const byIndex = new Map(report.sets.map((result) => [result.index, result]));
@@ -686,7 +706,7 @@ function loadView(data, actions) {
         set.video && set.video.source === "session" ? el("div", {class: "small"}, "from a video analysis") : ""),
       el("td", {}, photoBox, " ", sendPhoto, photoNote),
       el("td", {class: "num"}, result.photo_new_count === null || result.photo_new_count === undefined
-        ? "–" : `${result.photo_new_count}${newVolume}`),
+        ? "–" : `${result.photo_new_count}${newVolume}`, ...newLogsNote(result, set)),
       el("td", {class: "num"}, signed(result.difference)),
       el("td", {}, chip(result.status || "empty", SET_STATUS), el("div", {class: "small"}, result.message || "")));
   });
@@ -703,7 +723,7 @@ function loadView(data, actions) {
         : el("p", {class: "hint"}, "No sets yet. Add the first set when loading starts."),
       el("div", {class: "row", style: "margin-top:12px"}, addSet,
         el("span", {class: "hint", style: "margin:0"}, data.photo_scope === "cumulative"
-          ? "Each photo shows the whole stack, so a set's new logs are the photo's count minus the previous photo's."
+          ? "Each photo shows the whole stack, so a set's new logs are the ones not already in the previous photo."
           : "Each photo shows only its own set's logs."))),
   ];
 }

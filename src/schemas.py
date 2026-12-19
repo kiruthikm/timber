@@ -174,6 +174,9 @@ class LoadsConfig(BaseModel):
     # A set is flagged when the two counts differ by more than the larger of these two.
     count_tolerance_logs: int = Field(default=1, ge=0)
     count_tolerance_pct: float = Field(default=5.0, ge=0.0, le=100.0)
+    # Match the logs of each photo with the photo before it, so the new logs of a set are found one
+    # by one instead of by subtracting counts. Off: counts are subtracted.
+    match_photos: bool = True
 
 
 class PathsConfig(BaseModel):
