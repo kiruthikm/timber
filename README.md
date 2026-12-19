@@ -45,6 +45,8 @@ timber/
 │   ├── run_prototype.py           # Run rear audit + video loading CLI prototype
 │   ├── run_tag_reader.py          # Run yard yellow SUN tag & painted-ID cropper
 │   ├── set_roi.py                 # Click the truck-bay zone on a camera frame, print config lines
+│   ├── split_video_dataset.py     # Split the video-counter dataset by recording group; audit where the existing split leaks
+│   ├── score_video_counts.py      # Score the bay camera's lift and log counts against a hand-counted truth sheet
 │   ├── calibrate_volume.py        # Fit cft to tape-measured loads; print the correction factor and error range
 │   ├── eval_rear_corrections.py   # Score the rear audit against the hand-checked corrections
 │   ├── make_reference_board.py    # Print ArUco reference markers of an exact size
@@ -68,7 +70,8 @@ timber/
 │   └── volume.py                  # Quarter-girth cft, correction factor and error range
 ├── docs/
 │   ├── pilot_protocol.md          # The 5-10 truck pilot to run before the study
-│   └── tape_measure_study.md      # How to run the 30-load tape-measure study
+│   ├── tape_measure_study.md      # How to run the 30-load tape-measure study
+│   └── video_counter_validation.md # Hand-count the sample clips, split by recording group, score the video counter
 ├── tests/
 │   ├── conftest.py
 │   ├── test_api.py
@@ -88,7 +91,9 @@ timber/
 │   ├── test_rear_audit.py
 │   ├── test_reference_board.py
 │   ├── test_schemas.py
+│   ├── test_score_video_counts.py
 │   ├── test_set_roi.py
+│   ├── test_split_video_dataset.py
 │   ├── test_study_report.py
 │   ├── test_tag_reader.py
 │   ├── test_video_pipeline.py
@@ -283,6 +288,8 @@ A load is counted when the grapple leaves the truck-bed ROI, or at the end of th
 
 This is a small dataset from one site and one day, so expect to add footage and retrain. Test the trained model on clips it has not seen before relying on its counts.
 
+**Measuring it honestly**: the validation frames of this dataset are not independent of the training frames (clips filmed within two minutes of each other show the same scene, and each validation frame has such a neighbour in training; `python scripts/split_video_dataset.py --audit` lists them), and `models/best.pt` was trained on frames of five of the six clips, so neither the mAP nor a count on these clips says how well it counts a scene it has not seen. `docs/video_counter_validation.md` is the way to get a real number: hand-count the lifts of each clip into `data/video_truth.csv` (`python scripts/score_video_counts.py --template data/video_truth.csv` writes the empty sheet), build folds that each hold out a whole recording group (`python scripts/split_video_dataset.py`), train each fold with its own `--output`, score it on its held-out clips (`python scripts/score_video_counts.py --weights ... --clips ... --label fold_1`) and pool the folds (`--combine fold_1 fold_2 fold_3`). The score splits the error into wrong log counts inside real lifts, lifts that were not there, and lifts the camera missed. The scripts are tested on made-up data only; no hand counts or fold models exist yet.
+
 ### Yard Log Tag & Painted-ID Reader
 
 Detect yellow circular `SUN` tags, parent log end-face regions, and painted white-ID crops:
@@ -361,7 +368,7 @@ All runtime parameters live in [`config/settings.yaml`](config/settings.yaml) an
 
 Observed results on the current local CPU (`torch` CPU, `mode=zero_shot`, `conf_threshold=0.20`) evaluation (`data/outputs/eval/reports/eval_summary.md`) and test suite:
 
-- **Automated Tests**: `239` tests passing across `tests/` (`pytest -v`).
+- **Automated Tests**: `281` tests passing across `tests/` (`pytest -v`).
 - **Rear-View Log Stack Audit** (`RearAuditPipeline` with CLAHE dark-log recovery and missed-log rescue; logs on the truck floor are not counted):
   - `20261212_133119.jpg`: `47` logs, `235.88 px` median, `1` thin
   - `20261212_133120.jpg`: `48` logs, `239.21 px` median, `2` thin
