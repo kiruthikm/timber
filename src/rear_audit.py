@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 import math
 import re
@@ -162,18 +162,46 @@ _RESCUE_EDGE_CONTRAST = 12.0  # edge strength in grey levels x pixels (see _snap
 # outside). The logs checked by hand scored 0.72-0.86; the strongest other leftover outline
 # that fits between logs scored 0.41. The cut-off sits between the two, with floors so one
 # very strong measure cannot carry a weak one. A small sample, so worth rechecking on new
-# photos (scripts/eval_rear_corrections.py).
-_RESCUE_MIN_EVIDENCE = 0.62
-_RESCUE_MIN_EDGE_COVER = 0.50
+# photos (scripts/eval_rear_corrections.py). The cut-offs were lowered from 0.62 / 0.50 for a dark
+# log half behind the floor logs (it scores 0.58 / 0.50). Every other outline that passes the
+# remaining checks without being a log scored 0.38 or less on the three photos, and the one
+# non-log that reached 0.55 fails the lit-face check.
+_RESCUE_MIN_EVIDENCE = 0.55
+_RESCUE_MIN_EDGE_COVER = 0.45
 _RESCUE_MIN_LIT_FACE = 0.45
 _RESCUE_MAX_FIT_RMS = 0.10  # outline deviation from the fitted circle, as a share of the radius
 # A missing log is surrounded by logs, so no direction around it may be open for more than this.
 # A log lying on the truck floor has stack logs only above it (about 250 degrees open); the
 # misses checked by hand had 58-90 degrees.
 _RESCUE_MAX_OPEN_SECTOR_DEG = 200.0
+# A log half behind the floor logs leaves a hole open towards the floor (about 240 degrees) whose
+# centre sits below the log, and its rim only attracts a snap that starts within a quarter of a
+# radius of its centre. So a seed is dropped only past this angle, and a seed more open than
+# _RESCUE_MAX_OPEN_SECTOR_DEG is tried from a grid of starts around it; the outline found from any
+# start still has to be closed in by neighbours.
+_RESCUE_MAX_SEED_OPEN_SECTOR_DEG = 260.0
+_RESCUE_EDGE_STARTS = tuple(
+    (0.25 * i, 0.25 * j) for i in range(-3, 4) for j in range(-3, 4) if math.hypot(i, j) * 0.25 <= 0.8
+)
 _RESCUE_MAX_SHARE = 0.15  # never add more than this share of the logs already accepted
 _RESCUE_MAX_SEEDS = 60  # bounds the work on a busy photo (holes come first, then rejected circles)
 _RESCUE_STARTS = ((0.0, 0.0), (-0.45, 0.0), (0.45, 0.0), (0.0, -0.45), (0.0, 0.45))
+
+# --- Refinement pass: the size of each circle the finders accept ------------------------------
+# Hough circles are found on a photo shrunk to 1024 px and can lock onto a neighbour's rim or a
+# ring inside the log, so one log measured on three near-identical photos came out up to 25%
+# apart (volume goes with the diameter squared). The refinement snaps each circle onto the
+# outline it started on, in the full-size photo, and keeps the snapped circle only when that
+# outline is clear and close to the circle the finder drew; otherwise the finder's circle stays.
+# Limits chosen by eye on the three sample photos: they keep the snaps that fit the visible rim
+# and leave the finder's circle where the snapped one grew past it (a dark log, and a log half
+# behind a cloth).
+_REFINE_METHODS = ("hough", "contour")  # model masks and floor poles are left as they are
+_REFINE_MIN_EXISTING = 5
+_REFINE_MIN_EDGE_COVER = 0.50
+_REFINE_MAX_FIT_RMS = 0.08  # a clear rim is round; a rim that is not leaves the finder's circle
+_REFINE_RADIUS_BAND = (0.75, 1.30)  # snapped radius as a share of the finder's radius
+_REFINE_MAX_SHIFT = 0.25  # how far the centre may move, as a share of the diameter
 
 
 @dataclass
@@ -342,6 +370,36 @@ def _snap_outline(
     )
 
 
+def _prepare_snap_image(
+    image_bgr: np.ndarray, existing: list[_LogCandidate], med_r: float
+) -> Optional[tuple[np.ndarray, float, int, int]]:
+    """The stack as a smoothed, contrast-evened grey image for ``_snap_outline``.
+
+    Returns ``(image, sigma, x_offset, y_offset)``; the offsets place the crop in the photo.
+    Local contrast is evened out so dark logs show an outline. Tiles are about two log
+    diameters wide: local enough for shadow, wide enough that a log and the gap around it are
+    equalised together (so the result does not depend on the photo's resolution or on how
+    tightly the stack was cropped).
+    """
+    height, width = image_bgr.shape[:2]
+    med_d = 2.0 * med_r
+    pad = int(round(1.2 * med_r))
+    x1 = max(0, int(min(c.center_xy[0] - 0.5 * c.diameter_px for c in existing)) - pad)
+    x2 = min(width, int(max(c.center_xy[0] + 0.5 * c.diameter_px for c in existing)) + pad)
+    y1 = max(0, int(min(c.center_xy[1] - 0.5 * c.diameter_px for c in existing)) - pad)
+    y2 = min(height, int(max(c.center_xy[1] + 0.5 * c.diameter_px for c in existing)) + pad)
+    if x2 - x1 < 16 or y2 - y1 < 16:
+        return None
+    gray = cv2.cvtColor(image_bgr[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+    tiles = (
+        max(2, int(round(gray.shape[1] / (2.2 * med_d)))),
+        max(2, int(round(gray.shape[0] / (2.2 * med_d)))),
+    )
+    gray = cv2.createCLAHE(clipLimit=2.2, tileGridSize=tiles).apply(gray)
+    sigma = max(1.5, 0.025 * med_r)
+    return cv2.GaussianBlur(gray, (0, 0), sigma).astype(np.float32), sigma, x1, y1
+
+
 def _sanitize_session_id(raw_id: str) -> str:
     """Normalize session identifier to safe filename characters."""
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_id).strip("_")
@@ -379,6 +437,7 @@ class RearAuditPipeline:
         self.min_primary_detections = max(1, int(min_primary_detections))
         self.enable_floor_pole_detection = enable_floor_pole_detection
         self.model_skipped = False  # set when the model could not run on the last image
+        self.circles_refined = 0  # circles whose size was refined on the last image
 
     @property
     def detector(self) -> TimberDetector:
@@ -768,7 +827,61 @@ class RearAuditPipeline:
 
         combined = self._augment_with_clahe_stack_pass(image_bgr, combined, scale)
         combined = self._filter_oversized_edge_outliers(combined)
+        combined = self._refine_circle_sizes(image_bgr, combined)
         return self._rescue_missed_logs(image_bgr, combined, raw_circles), True
+
+    def _refine_circle_sizes(
+        self,
+        image_bgr: np.ndarray,
+        candidates: list[_LogCandidate],
+    ) -> list[_LogCandidate]:
+        """Snap the Hough and contour circles onto the outline they started on.
+
+        Only the circle's centre and diameter can change, and only when the snapped outline is
+        clear (strong edge most of the way round, close to a circle), stays near the finder's
+        circle, and does not run into a neighbour. Everything else is returned as it was.
+        """
+        self.circles_refined = 0
+        if len(candidates) < _REFINE_MIN_EXISTING:
+            return candidates
+        med_r = 0.5 * float(np.median([c.diameter_px for c in candidates]))
+        if med_r <= 2.0:
+            return candidates
+        prepared = _prepare_snap_image(image_bgr, candidates, med_r)
+        if prepared is None:
+            return candidates
+        smooth, sigma, x1, y1 = prepared
+
+        refined = list(candidates)
+        low, high = _REFINE_RADIUS_BAND
+        for index, cand in enumerate(candidates):
+            if cand.method not in _REFINE_METHODS:
+                continue
+            radius = 0.5 * cand.diameter_px
+            outline = _snap_outline(smooth, cand.center_xy[0] - x1, cand.center_xy[1] - y1, radius, sigma)
+            if (
+                outline is None
+                or not (low * radius <= outline.radius <= high * radius)
+                or outline.edge_cover < _REFINE_MIN_EDGE_COVER
+                or outline.fit_rms > _REFINE_MAX_FIT_RMS
+            ):
+                continue
+            new_centre = (outline.center_xy[0] + x1, outline.center_xy[1] + y1)
+            if math.hypot(new_centre[0] - cand.center_xy[0], new_centre[1] - cand.center_xy[1]) > (
+                _REFINE_MAX_SHIFT * cand.diameter_px
+            ):
+                continue
+            moved = replace(
+                cand,
+                center_xy=new_centre,
+                diameter_px=2.0 * outline.radius,
+                area_px=math.pi * outline.radius**2,
+            )
+            if _is_overlapping_candidate(moved, [o for k, o in enumerate(refined) if k != index]):
+                continue
+            refined[index] = moved
+            self.circles_refined += 1
+        return refined
 
     def _rescue_missed_logs(
         self,
@@ -795,42 +908,29 @@ class RearAuditPipeline:
             if all(math.hypot(x - c.center_xy[0], y - c.center_xy[1]) > 0.5 * med_r for c in existing):
                 seeds.append((x, y, max(r, 0.7 * med_r)))
         med_d = 2.0 * med_r
-        kept_seeds: list[tuple[float, float, float]] = []
+        kept_seeds: list[tuple[float, float, float, tuple[tuple[float, float], ...]]] = []
         for seed in seeds:
-            if _open_sector_deg(seed[0], seed[1], seed[2], existing, med_d) > _RESCUE_MAX_OPEN_SECTOR_DEG:
+            open_deg = _open_sector_deg(seed[0], seed[1], seed[2], existing, med_d)
+            if open_deg > _RESCUE_MAX_SEED_OPEN_SECTOR_DEG:
                 continue  # on the floor or beyond the stack, not in a hole inside it
             if all(math.hypot(seed[0] - o[0], seed[1] - o[1]) > 0.35 * med_r for o in kept_seeds):
-                kept_seeds.append(seed)
+                starts = _RESCUE_EDGE_STARTS if open_deg > _RESCUE_MAX_OPEN_SECTOR_DEG else _RESCUE_STARTS
+                kept_seeds.append((seed[0], seed[1], seed[2], starts))
                 if len(kept_seeds) >= _RESCUE_MAX_SEEDS:
                     break
         if not kept_seeds:
             return existing
 
-        # Work on the stack only, with local contrast evened out so dark logs show an outline.
         height, width = image_bgr.shape[:2]
-        pad = int(round(1.2 * med_r))
-        x1 = max(0, int(min(c.center_xy[0] - 0.5 * c.diameter_px for c in existing)) - pad)
-        x2 = min(width, int(max(c.center_xy[0] + 0.5 * c.diameter_px for c in existing)) + pad)
-        y1 = max(0, int(min(c.center_xy[1] - 0.5 * c.diameter_px for c in existing)) - pad)
-        y2 = min(height, int(max(c.center_xy[1] + 0.5 * c.diameter_px for c in existing)) + pad)
-        if x2 - x1 < 16 or y2 - y1 < 16:
+        prepared = _prepare_snap_image(image_bgr, existing, med_r)
+        if prepared is None:
             return existing
-        gray = cv2.cvtColor(image_bgr[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
-        # Tiles about two log diameters wide: local enough for shadow, wide enough that a log
-        # and the gap around it are equalised together (so the result does not depend on the
-        # photo's resolution or on how tightly the stack was cropped).
-        tiles = (
-            max(2, int(round(gray.shape[1] / (2.2 * med_d)))),
-            max(2, int(round(gray.shape[0] / (2.2 * med_d)))),
-        )
-        gray = cv2.createCLAHE(clipLimit=2.2, tileGridSize=tiles).apply(gray)
-        sigma = max(1.5, 0.025 * med_r)
-        smooth = cv2.GaussianBlur(gray, (0, 0), sigma).astype(np.float32)
+        smooth, sigma, x1, y1 = prepared
 
         outlines: list[_Outline] = []
         low, high = _RESCUE_SIZE_BAND
-        for sx, sy, sr in kept_seeds:
-            for dx, dy in _RESCUE_STARTS:
+        for sx, sy, sr, starts in kept_seeds:
+            for dx, dy in starts:
                 outline = _snap_outline(smooth, sx + dx * med_r - x1, sy + dy * med_r - y1, sr, sigma)
                 if outline is None or not (low * med_r <= outline.radius <= high * med_r):
                     continue
@@ -1309,6 +1409,7 @@ class RearAuditPipeline:
 
         height, width = image_bgr.shape[:2]
         self.model_skipped = False
+        self.circles_refined = 0
         try:
             detections = self.detector.segment_rear_logs(image_bgr)
         except Exception as exc:
@@ -1599,6 +1700,7 @@ class RearAuditPipeline:
                 "image_height": height,
                 "model_mode": self.config.model.mode,
                 "model_skipped": self.model_skipped,
+                "circles_refined": self.circles_refined,
                 "looks_like_stack": looks_like_stack,
                 "stack_rejected": stack_rejected,
                 # What to fix if the photo should be taken again (blur, dark, cut off, no board).

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -16,9 +17,11 @@ from src.detector import DetectionOutput, TimberDetector
 from src.rear_audit import (
     RearAuditPipeline,
     _LogCandidate,
+    _RESCUE_STARTS,
     _looks_like_log_stack,
     _free_space_seeds,
     _is_overlapping_candidate,
+    _prepare_snap_image,
     _snap_outline,
     load_image_bgr,
 )
@@ -183,6 +186,44 @@ def test_rescue_adds_a_faint_log_in_a_hole_and_leaves_accepted_logs_alone() -> N
     assert added.diameter_px == pytest.approx(140.0, rel=0.15)
 
 
+def _edge_scene() -> tuple[np.ndarray, list[_LogCandidate]]:
+    """Four columns of logs in three rows with the bottom-right one gone and a dim log at the bottom.
+
+    The dim log at (330, 500) has the open floor on its right, so the hole it leaves is open
+    to one side by more than a hole inside the stack is.
+    """
+    image = np.full((700, 900, 3), 28, dtype=np.uint8)
+    radius, existing = 70, []
+    for j, cy in enumerate((160, 330, 500)):
+        for i, cx in enumerate((160, 330, 500, 670)):
+            if (i, j) == (3, 2):
+                continue
+            is_dim = (i, j) == (1, 2)
+            shade = 95 if is_dim else 150
+            cv2.circle(image, (cx, cy), radius, (shade * 0.8, shade * 0.9, shade), -1, cv2.LINE_AA)
+            cv2.circle(image, (cx, cy), 48, (shade * 0.6, shade * 0.7, shade * 0.8), 2, cv2.LINE_AA)
+            if not is_dim:
+                existing.append(
+                    _LogCandidate((float(cx), float(cy)), 2.0 * radius, 0.9, math.pi * radius * radius, 0.45, "hough")
+                )
+    return cv2.GaussianBlur(image, (0, 0), 1.2), existing
+
+
+def test_rescue_finds_a_dim_log_at_the_edge_of_the_stack(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hole open towards the floor is searched from a grid of starts, which finds the log in it."""
+    image, existing = _edge_scene()
+    rescued = _rescue_pipeline()._rescue_missed_logs(image, list(existing), [])
+
+    added = [c for c in rescued if c.method == "rescue"]
+    assert len(added) == 1
+    assert math.hypot(added[0].center_xy[0] - 330, added[0].center_xy[1] - 500) < 12
+    assert added[0].diameter_px == pytest.approx(140.0, rel=0.15)
+
+    # With only the usual few starts the snap does not reach this log, so the grid is what finds it.
+    monkeypatch.setattr("src.rear_audit._RESCUE_EDGE_STARTS", _RESCUE_STARTS)
+    assert _rescue_pipeline()._rescue_missed_logs(image, list(existing), []) == existing
+
+
 def test_rescue_ignores_an_empty_gap_between_logs() -> None:
     """The same hole with nothing in it is a dark gap: the outline around it belongs to the neighbours."""
     image, existing = _grid_scene(missing_log=False)
@@ -194,6 +235,79 @@ def test_rescue_needs_a_stack_to_reason_about() -> None:
     image, existing = _grid_scene(missing_log=True)
     few = existing[:5]
     assert _rescue_pipeline()._rescue_missed_logs(image, list(few), []) == few
+
+
+def _off_size(logs: list[_LogCandidate], scale: float = 1.15, shift: float = 12.0) -> list[_LogCandidate]:
+    """The same logs as a circle finder might draw them: a little too big and off to one side."""
+    return [
+        replace(
+            c,
+            center_xy=(c.center_xy[0] + shift, c.center_xy[1] - shift),
+            diameter_px=c.diameter_px * scale,
+            area_px=c.area_px * scale * scale,
+        )
+        for c in logs
+    ]
+
+
+def test_refine_pulls_circles_onto_the_rim_of_each_log() -> None:
+    """Circles 15% too big and 17 px off settle back on the 140 px logs they were drawn around."""
+    image, logs = _grid_scene(missing_log=True)
+    pipeline = _rescue_pipeline()
+    refined = pipeline._refine_circle_sizes(image, _off_size(logs))
+
+    assert pipeline.circles_refined == len(logs)
+    for before, after in zip(logs, refined):
+        assert after.diameter_px == pytest.approx(140.0, rel=0.04)
+        assert math.hypot(after.center_xy[0] - before.center_xy[0], after.center_xy[1] - before.center_xy[1]) < 5.0
+        assert after.area_px == pytest.approx(math.pi * (after.diameter_px / 2) ** 2)
+
+
+def test_refine_keeps_a_circle_where_there_is_no_clear_outline() -> None:
+    """On an even grey photo there is no rim to snap to, so the finder's circles stay as drawn."""
+    _, logs = _grid_scene(missing_log=True)
+    blank = np.full((700, 700, 3), 90, dtype=np.uint8)
+    drawn = _off_size(logs)
+    pipeline = _rescue_pipeline()
+    refined = pipeline._refine_circle_sizes(blank, list(drawn))
+
+    assert pipeline.circles_refined == 0
+    assert all(a is b for a, b in zip(refined, drawn))
+
+
+def test_refine_leaves_model_masks_and_floor_poles_alone() -> None:
+    """Only circles from the shape finders are refined; a model mask or a floor pole keeps its size."""
+    image, logs = _grid_scene(missing_log=True)
+    mixed = [replace(c, method=m) for c, m in zip(_off_size(logs), ["primary", "floor_pole"] + ["hough"] * 6)]
+    pipeline = _rescue_pipeline()
+    refined = pipeline._refine_circle_sizes(image, list(mixed))
+
+    assert refined[0] is mixed[0] and refined[1] is mixed[1]
+    assert pipeline.circles_refined == 6
+    assert all(r is not m for r, m in zip(refined[2:], mixed[2:]))
+
+
+def test_refine_does_not_push_a_circle_into_its_neighbour() -> None:
+    """A snap that would overlap the next log is dropped, so the circles stay a log apart."""
+    image, logs = _grid_scene(missing_log=True)
+    # Two circles drawn on one log: snapping either would land it on top of the other.
+    twin = replace(logs[0], center_xy=(logs[0].center_xy[0] + 6.0, logs[0].center_xy[1]))
+    drawn = [logs[0], twin] + _off_size(logs[1:])
+    pipeline = _rescue_pipeline()
+    refined = pipeline._refine_circle_sizes(image, list(drawn))
+
+    assert refined[0] is drawn[0] and refined[1] is drawn[1]  # both stay as the finder drew them
+    assert all(r is not d for r, d in zip(refined[2:], drawn[2:]))  # the other logs are refined
+
+
+def test_prepare_snap_image_covers_the_stack_with_an_offset() -> None:
+    """The image handed to the snapping is a crop of the stack; the offsets say where it sits."""
+    image, logs = _grid_scene(missing_log=True)
+    smooth, sigma, x_off, y_off = _prepare_snap_image(image, logs, 70.0)
+
+    assert smooth.dtype == np.float32 and sigma >= 1.5
+    assert 0 <= x_off < 160 and 0 <= y_off < 160
+    assert smooth.shape[1] <= image.shape[1] - x_off and smooth.shape[0] <= image.shape[0] - y_off
 
 
 def test_snap_outline_follows_the_edge_from_an_off_centre_start() -> None:

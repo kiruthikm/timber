@@ -184,10 +184,11 @@ def test_main_audits_a_photo_with_a_printed_board_for_its_scale(
 
     assert code == 0, out
     assert "skipped" not in out
-    # Six 140 px logs at 0.2 cm per pixel are 28 cm across: about 3.2 cft each, 19-20 in all.
+    # Each disc is drawn 140 px wide with a dark 3 px outline. The audit sizes a log at its strongest
+    # edge, the lit face against the outline, so about 135 px: 27 cm at 0.2 cm per pixel, 2.9 cft each.
     line = next(l for l in out.splitlines() if l.startswith("L1"))
     system_cft = float(line.split()[-3])
-    assert system_cft == pytest.approx(6 * estimate_load_volume([140.0], 140.0, 0.2, 3.0).total_cft, rel=0.08)
+    assert system_cft == pytest.approx(6 * estimate_load_volume([135.0], 135.0, 0.2, 3.0).total_cft, rel=0.08)
 
 
 def test_main_reports_a_photo_with_no_scale_instead_of_guessing(
