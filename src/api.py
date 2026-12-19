@@ -449,9 +449,15 @@ def create_app(
     @fastapi_app.post("/corrections/rear")
     def correct_rear(correction: RearCorrection) -> dict[str, Any]:
         """Save a hand-checked rear count, plus training labels when every log is outlined."""
-        outputs_root = _resolve_outputs_dir(get_config(fastapi_app))
+        cfg = get_config(fastapi_app)
+        outputs_root = _resolve_outputs_dir(cfg)
         try:
-            result = save_rear_correction(correction, outputs_root)
+            result = save_rear_correction(
+                correction,
+                outputs_root,
+                correction_factor=cfg.rear_audit.volume_correction_factor,
+                error_pct=cfg.rear_audit.volume_error_pct,
+            )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:

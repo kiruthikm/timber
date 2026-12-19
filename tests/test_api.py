@@ -572,3 +572,31 @@ def test_rejected_rear_photo_with_yard_tags_is_not_left_blank(tmp_path: Path, mo
         assert client.get(data["report_path"]).json()["metadata"]["tagged_log_count"] == 1
         annotated = client.get(data["annotated_image_path"]).content
         assert annotated == client.get(data["yard_tags"]["annotated_image_path"]).content
+
+
+def test_rear_correction_applies_the_configured_correction_factor_and_range(tmp_path: Path) -> None:
+    """The saved volume matches the one the page shows: corrected, with its range."""
+    cfg = _build_test_config(tmp_path)
+    cfg.rear_audit.volume_correction_factor = 1.1
+    cfg.rear_audit.volume_error_pct = 5.0
+    app = create_app(config=cfg, detector=_StubApiDetector())  # type: ignore[arg-type]
+    stack = {"location": "stack", "source": "detected"}
+    marks = [{**stack, "x": 80, "y": 100, "diameter_px": 48}, {**stack, "x": 160, "y": 100, "diameter_px": 52}]
+    body = {"session_id": "fit1", "marks": marks, "removed_log_ids": [],
+            "cm_per_px": 0.5, "log_length_m": 3.0, "scale_source": "reference_board"}
+
+    with TestClient(app) as client:
+        client.post(
+            "/analyze/rear-image?session_id=fit1",
+            files={"file": ("r.jpg", io.BytesIO(_encode_dummy_jpg_bytes()), "image/jpeg")},
+        )
+        data = client.post("/corrections/rear", json=body).json()
+
+        raw = quarter_girth_cft(24.0, 3.0) + quarter_girth_cft(26.0, 3.0)
+        assert data["volume"]["total_cft"] == pytest.approx(raw * 1.1, abs=0.01)
+        assert data["volume"]["correction_factor"] == 1.1
+        assert data["volume"]["total_low_cft"] == pytest.approx(raw * 1.1 * 0.95, abs=0.01)
+        assert data["volume"]["total_high_cft"] == pytest.approx(raw * 1.1 * 1.05, abs=0.01)
+        saved = client.get(data["saved_url"]).json()
+        assert saved["scale_source"] == "reference_board"
+        assert sum(m["volume_cft"] for m in saved["marks"]) == pytest.approx(data["volume"]["total_cft"], abs=0.01)

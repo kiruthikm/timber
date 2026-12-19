@@ -101,3 +101,30 @@ def test_default_settings_have_the_log_length_but_no_scale() -> None:
     cfg = load_settings(PROJECT_ROOT / "config" / "settings.yaml")
     assert cfg.rear_audit.log_length_m == 3.8
     assert cfg.rear_audit.pixel_to_cm is None
+
+
+def test_correction_factor_multiplies_every_log_and_the_total() -> None:
+    raw = estimate_load_volume([100.0, 200.0, None], 150.0, 0.1, 3.0)
+    fitted = estimate_load_volume([100.0, 200.0, None], 150.0, 0.1, 3.0, correction_factor=1.08)
+
+    assert fitted.correction_factor == 1.08
+    assert fitted.per_log_cft == pytest.approx([v * 1.08 for v in raw.per_log_cft], rel=1e-3)
+    assert fitted.total_cft == pytest.approx(raw.total_cft * 1.08, rel=1e-3)
+    assert fitted.estimated_cft == pytest.approx(raw.estimated_cft * 1.08, rel=1e-3)
+    # The diameters are measurements; the correction acts on the volume only.
+    assert fitted.per_log_diameter_cm == raw.per_log_diameter_cm
+
+
+def test_error_pct_gives_a_range_around_the_total_and_is_empty_without_it() -> None:
+    plain = estimate_load_volume([100.0, 200.0], 150.0, 0.1, 3.0)
+    assert plain.error_pct is None and plain.total_low_cft is None and plain.total_high_cft is None
+
+    ranged = estimate_load_volume([100.0, 200.0], 150.0, 0.1, 3.0, error_pct=5.0)
+    assert ranged.total_low_cft == pytest.approx(ranged.total_cft * 0.95, abs=0.002)
+    assert ranged.total_high_cft == pytest.approx(ranged.total_cft * 1.05, abs=0.002)
+
+
+@pytest.mark.parametrize("factor, error", [(0.0, None), (-1.0, None), (float("nan"), None), (1.0, -2.0)])
+def test_correction_factor_and_error_must_be_sensible(factor: float, error) -> None:
+    with pytest.raises(ValueError):
+        estimate_load_volume([100.0], 100.0, 0.1, 3.0, correction_factor=factor, error_pct=error)

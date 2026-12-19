@@ -17,6 +17,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from src.detector import DetectionOutput, TimberDetector, is_out_of_memory
 from src.geometry import classify_batch_sizes, estimate_circle_diameter_px
 from src.schemas import AppConfig, RearAuditReport, RearLogRecord, SizeFlag
+from src.reference_board import BoardScale, find_board_scale
 from src.volume import LoadVolume, estimate_load_volume
 
 DetectionMethod = Literal["primary", "hough", "contour", "rescue", "floor_pole"]
@@ -1486,8 +1487,29 @@ class RearAuditPipeline:
         )
         flags = list(stack_flags) + [None] * len(floor_poles_ordered)
 
-        px_to_cm = self.config.rear_audit.pixel_to_cm
-        log_length_m = self.config.rear_audit.log_length_m
+        rear_cfg = self.config.rear_audit
+        board: Optional[BoardScale] = None
+        if rear_cfg.reference_marker_cm is not None and stack_candidates:
+            board = find_board_scale(
+                image_bgr,
+                float(rear_cfg.reference_marker_cm),
+                rear_cfg.reference_marker_dictionary,
+                rear_cfg.reference_marker_ids,
+            )
+        # A board seen in this very photo beats a fixed setting made on another day.
+        if board is not None:
+            px_to_cm: Optional[float] = board.cm_per_px
+            scale_source: Optional[str] = "reference_board"
+        else:
+            px_to_cm = rear_cfg.pixel_to_cm
+            scale_source = "camera" if px_to_cm is not None else None
+        scale_warning = board.warning if board is not None else None
+        if board is None and rear_cfg.reference_marker_cm is not None and stack_candidates:
+            scale_warning = (
+                "The reference board was not found in this photo"
+                + ("; the camera setup scale is used instead." if px_to_cm is not None else ".")
+            )
+        log_length_m = rear_cfg.log_length_m
         volume: Optional[LoadVolume] = None
         if px_to_cm is not None and log_length_m is not None and stack_candidates:
             volume = estimate_load_volume(
@@ -1495,6 +1517,8 @@ class RearAuditPipeline:
                 median_diameter_px,
                 float(px_to_cm),
                 float(log_length_m),
+                correction_factor=float(rear_cfg.volume_correction_factor),
+                error_pct=rear_cfg.volume_error_pct,
             )
         logs: list[RearLogRecord] = []
         method_counts = {"primary": 0, "hough": 0, "contour": 0, "rescue": 0, "floor_pole": 0}
@@ -1533,6 +1557,10 @@ class RearAuditPipeline:
             stack_rejected=stack_rejected,
             volume_cft=volume.total_cft if volume else None,
         )
+        if board is not None:
+            for marker in board.markers:
+                quad = np.array(marker.corners, dtype=np.int32).reshape(-1, 1, 2)
+                cv2.polylines(annotated, [quad], True, (255, 200, 0), max(2, width // 800))
         if not cv2.imwrite(str(snapshot_path), annotated):
             raise RuntimeError(f"Failed to write annotated rear-audit image: {snapshot_path}")
 
@@ -1570,7 +1598,17 @@ class RearAuditPipeline:
                 "min_circularity": float(self.config.rear_audit.min_circularity),
                 "min_area_px": int(self.config.rear_audit.min_area_px),
                 "max_area_ratio": float(self.config.rear_audit.max_area_ratio),
-                "pixel_to_cm": px_to_cm,
+                # The setting from config, which the page offers as "camera setup".
+                "pixel_to_cm": rear_cfg.pixel_to_cm,
+                # The scale this audit actually used, and where it came from.
+                "scale": {
+                    "source": scale_source,
+                    "cm_per_px": px_to_cm,
+                    "warning": scale_warning,
+                    "board": board.model_dump() if board is not None else None,
+                },
+                "volume_correction_factor": float(rear_cfg.volume_correction_factor),
+                "volume_error_pct": rear_cfg.volume_error_pct,
                 "log_length_m": log_length_m,
                 "volume": (
                     volume.model_dump(exclude={"per_log_cft", "per_log_diameter_cm"})

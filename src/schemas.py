@@ -153,6 +153,16 @@ class RearAuditConfig(BaseModel):
     pixel_to_cm: Optional[float] = Field(default=None, gt=0.0)
     # One length for every log in the load. With pixel_to_cm it gives the quarter-girth cft.
     log_length_m: Optional[float] = Field(default=None, gt=0.0)
+    # Side of the black square of a printed ArUco marker placed flat against the log ends.
+    # When set, the marker found in the photo gives the scale in place of pixel_to_cm.
+    reference_marker_cm: Optional[float] = Field(default=None, gt=0.0)
+    reference_marker_dictionary: str = Field(default="DICT_4X4_50", pattern=r"^DICT_[A-Z0-9_]+$")
+    # Only these marker ids count as the reference board; None accepts any id.
+    reference_marker_ids: Optional[list[int]] = Field(default=None, max_length=64)
+    # From scripts/calibrate_volume.py: multiplies every volume so it matches tape-measured loads,
+    # and the typical error left over, which the page shows as a range around the total.
+    volume_correction_factor: float = Field(default=1.0, gt=0.0, le=5.0)
+    volume_error_pct: Optional[float] = Field(default=None, ge=0.0, le=100.0)
 
 
 class PathsConfig(BaseModel):

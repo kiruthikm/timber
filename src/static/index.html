@@ -298,6 +298,9 @@ function rearEditor(data, extraStats) {
   const lengthInput = el("input", {type: "number", min: "0", step: "0.1"});
   const unit = el("select", {}, el("option", {value: "ft"}, "ft"), el("option", {value: "m"}, "m"));
   const scaleMode = el("select", {});
+  // A printed board seen in this photo comes first, so it is the scale chosen unless changed.
+  const board = (data.metadata.scale || {}).source === "reference_board" ? data.metadata.scale : null;
+  if (board) scaleMode.append(el("option", {value: "board"}, `reference board in the photo (${board.board.marker_count} found)`));
   if (data.metadata.pixel_to_cm) scaleMode.append(el("option", {value: "camera"}, "camera setup"));
   scaleMode.append(el("option", {value: "reference"}, "line drawn on the photo"),
     el("option", {value: "typical"}, "typical log diameter"));
@@ -312,6 +315,9 @@ function rearEditor(data, extraStats) {
     lengthInput.value = String(data.metadata.log_length_m);
     unit.value = "m";
   }
+  // From scripts/calibrate_volume.py: the fit to tape-measured loads and the error left over.
+  const factor = data.metadata.volume_correction_factor > 0 ? data.metadata.volume_correction_factor : 1;
+  const errorPct = data.metadata.volume_error_pct;
 
   function volumeNow(kept) {
     const metres = parseFloat(lengthInput.value) / (unit.value === "ft" ? FT_PER_M : 1);
@@ -321,7 +327,9 @@ function rearEditor(data, extraStats) {
     const median = !sizes.length ? null : sizes.length % 2 ? sizes[mid] : (sizes[mid - 1] + sizes[mid]) / 2;
     const entered = parseFloat(scaleInput.value);
     let cmPerPx = null;
-    if (scaleMode.value === "camera") {
+    if (scaleMode.value === "board") {
+      cmPerPx = board.cm_per_px;
+    } else if (scaleMode.value === "camera") {
       cmPerPx = data.metadata.pixel_to_cm;
     } else if (entered > 0 && scaleMode.value === "reference" && ref) {
       cmPerPx = entered / (Math.hypot(ref.x2 - ref.x1, ref.y2 - ref.y1) || NaN);
@@ -332,7 +340,7 @@ function rearEditor(data, extraStats) {
     // Every log is worked out from its own diameter; only a log with no outline uses the median.
     const items = kept.map((mark) => {
       const cm = (mark.d || median) * cmPerPx;
-      return {mark, cm, cft: quarterGirthCft(cm, metres), estimated: !mark.d};
+      return {mark, cm, cft: quarterGirthCft(cm, metres) * factor, estimated: !mark.d};
     });
     let totalCft = 0, estimated = 0, estimatedCount = 0;
     for (const item of items) {
@@ -367,12 +375,17 @@ function rearEditor(data, extraStats) {
 
   function updateVolume(kept) {
     const mode = scaleMode.value;
-    scaleInput.hidden = scaleLabel.hidden = mode === "camera";
+    scaleInput.hidden = scaleLabel.hidden = mode === "camera" || mode === "board";
     scaleLabel.textContent = mode === "reference" ? "Real length of the line (cm)" : "Typical log diameter (cm)";
     const v = volumeNow(kept);
     show(volumeStat, v ? v.totalCft.toFixed(1) : "–");
     if (v) {
+      const range = errorPct > 0
+        ? ` · likely between ${(v.totalCft * (1 - errorPct / 100)).toFixed(1)} and ${(v.totalCft * (1 + errorPct / 100)).toFixed(1)} cft (±${errorPct}%)`
+        : " · no error range yet: compare some loads with tape tallies (scripts/calibrate_volume.py)";
       volumeNote.textContent = `Scale ${v.cmPerPx.toFixed(4)} cm per pixel · median log ${v.median ? (v.median * v.cmPerPx).toFixed(1) : "?"} cm`
+        + (factor !== 1 ? ` · volumes multiplied by ${factor} (fit to tape-measured loads)` : "")
+        + range
         + (v.estimatedCount ? ` · ${v.estimatedCount} log(s) with no outline are counted at the median size`
           + ` (${v.estimated.toFixed(1)} cft of the total)` : "");
     } else if (mode === "reference" && !ref) {
@@ -381,6 +394,9 @@ function rearEditor(data, extraStats) {
     } else {
       volumeNote.textContent = "Enter the log length and the scale to get the volume.";
     }
+    // Why the scale may be wrong: markers that disagree, or a board that was expected but not seen.
+    const scaleWarning = (data.metadata.scale || {}).warning;
+    if (scaleWarning && (mode === "board" || !board)) volumeNote.textContent += ` · ${scaleWarning}`;
     renderTable(v);
     return v;
   }
@@ -521,7 +537,7 @@ function rearEditor(data, extraStats) {
             source: mark.added ? "added" : "detected",
           })),
           ...(v ? {cm_per_px: v.cmPerPx, log_length_m: v.metres,
-            scale_source: {camera: "camera", reference: "reference", typical: "typical_diameter"}[scaleMode.value]} : {}),
+            scale_source: {board: "reference_board", camera: "camera", reference: "reference", typical: "typical_diameter"}[scaleMode.value]} : {}),
         }),
       });
       total.lastChild.textContent = "logs (checked)";
@@ -548,8 +564,8 @@ function rearEditor(data, extraStats) {
         el("label", {}, "Log length "), lengthInput, unit,
         el("label", {style: "margin-left:12px"}, "Scale from "), scaleMode, scaleLabel, scaleInput),
       volumeNote,
-      el("p", {class: "hint"}, "Volume uses each log's own measured diameter. For the best accuracy, use a measuring "
-        + "line over an object of known length level with the log ends; a typical diameter is only as good as the "
+      el("p", {class: "hint"}, "Volume uses each log's own measured diameter. For the best accuracy, place a printed "
+        + "reference board (or draw a measuring line over an object of known length) level with the log ends; a typical diameter is only as good as the "
         + "tape measurements behind it, and an error in diameter is doubled in the volume.")),
     el("div", {class: "row", style: "margin:10px 0"}, el("label", {}, "Adding: ", kind), save, status),
     svg, tableBox);

@@ -37,7 +37,7 @@ class RearCorrection(BaseModel):
     # With both set, the record also carries the quarter-girth volume of the checked logs.
     cm_per_px: Optional[float] = Field(default=None, gt=0.0)
     log_length_m: Optional[float] = Field(default=None, gt=0.0)
-    scale_source: Optional[Literal["camera", "reference", "typical_diameter"]] = None
+    scale_source: Optional[Literal["camera", "reference_board", "reference", "typical_diameter"]] = None
 
 
 def source_image_path(outputs_dir: Path, session_id: str) -> Path:
@@ -56,7 +56,11 @@ def _label_line(mark: CheckedMark, width: int, height: int) -> str:
     return f"{REAR_LOG_END_CLASS_ID} {' '.join(coords)}"
 
 
-def _checked_volume(correction: RearCorrection) -> Optional[LoadVolume]:
+def _checked_volume(
+    correction: RearCorrection,
+    correction_factor: float = 1.0,
+    error_pct: Optional[float] = None,
+) -> Optional[LoadVolume]:
     """Quarter-girth volume of the checked logs, or ``None`` without a scale and a length."""
     if correction.cm_per_px is None or correction.log_length_m is None or not correction.marks:
         return None
@@ -68,13 +72,24 @@ def _checked_volume(correction: RearCorrection) -> Optional[LoadVolume]:
             median_px,
             correction.cm_per_px,
             correction.log_length_m,
+            correction_factor=correction_factor,
+            error_pct=error_pct,
         )
     except ValueError:  # a log with no outline and no stack log to take a size from
         return None
 
 
-def save_rear_correction(correction: RearCorrection, outputs_dir: Path) -> dict[str, Any]:
-    """Write the checked count and, if every log has an outline, a training image and labels."""
+def save_rear_correction(
+    correction: RearCorrection,
+    outputs_dir: Path,
+    correction_factor: float = 1.0,
+    error_pct: Optional[float] = None,
+) -> dict[str, Any]:
+    """Write the checked count and, if every log has an outline, a training image and labels.
+
+    ``correction_factor`` and ``error_pct`` are the volume fit to tape-measured loads, so the
+    saved volume matches the one the page showed.
+    """
     source = source_image_path(outputs_dir, correction.session_id)
     if not source.is_file():
         raise FileNotFoundError(f"No rear photo saved for session {correction.session_id}.")
@@ -103,7 +118,7 @@ def save_rear_correction(correction: RearCorrection, outputs_dir: Path) -> dict[
         label_path.unlink(missing_ok=True)
 
     floor = sum(1 for m in correction.marks if m.location == "floor")
-    volume = _checked_volume(correction)
+    volume = _checked_volume(correction, correction_factor, error_pct)
     summary = {
         "session_id": correction.session_id,
         "total": len(correction.marks),

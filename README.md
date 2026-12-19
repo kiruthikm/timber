@@ -44,7 +44,9 @@ timber/
 │   ├── run_prototype.py           # Run rear audit + video loading CLI prototype
 │   ├── run_tag_reader.py          # Run yard yellow SUN tag & painted-ID cropper
 │   ├── set_roi.py                 # Click the truck-bay zone on a camera frame, print config lines
+│   ├── calibrate_volume.py        # Fit cft to tape-measured loads; print the correction factor and error range
 │   ├── eval_rear_corrections.py   # Score the rear audit against the hand-checked corrections
+│   ├── make_reference_board.py    # Print ArUco reference markers of an exact size
 │   └── run_eval.py                # Full-corpus rear, video, and confidence-sweep evaluator
 ├── src/
 │   ├── __init__.py
@@ -55,17 +57,21 @@ timber/
 │   ├── schemas.py                 # Pydantic v2 configs & report models + load_settings
 │   ├── tag_reader.py              # TagReaderPipeline (yellow circular tags + painted-ID crops)
 │   ├── video_pipeline.py          # VideoLoadingPipeline (state machine, pan guard, delta/grapple drop)
-│   └── volume.py                  # Quarter-girth cft from log end diameters
+│   ├── reference_board.py         # Scale from printed ArUco markers placed against the log ends
+│   └── volume.py                  # Quarter-girth cft, correction factor and error range
 ├── tests/
 │   ├── conftest.py
 │   ├── test_api.py
+│   ├── test_calibrate_volume.py
 │   ├── test_dataset_and_train.py
 │   ├── test_detector.py
 │   ├── test_docker_consistency.py
 │   ├── test_eval.py
 │   ├── test_eval_rear_corrections.py
 │   ├── test_geometry.py
+│   ├── test_make_reference_board.py
 │   ├── test_rear_audit.py
+│   ├── test_reference_board.py
 │   ├── test_schemas.py
 │   ├── test_set_roi.py
 │   ├── test_tag_reader.py
@@ -132,12 +138,14 @@ Open `http://127.0.0.1:8000/` to upload a rear stack photo, a yard tag photo, or
 - Counts are drafts. Rear results say when every mark came from circle-finding and none from the model.
 - Correct a rear result on the photo: click a mark to remove it, click or drag to add one, then **Save checked count**. The record goes to `data/outputs/corrections/<session>.json`.
 - When every kept log has an outline, a YOLO-seg image and label (class `2: rear_log_end`) are also saved under `data/outputs/corrections/images/` and `labels/`. Floor logs start as dots with no outline: remove each and drag a circle over its end. `prepare_dataset.py` does not read these yet.
-- **Volume (cft)**: each log's volume is the quarter-girth (Hoppus) rule, `(pi * diameter / 4)^2 * length`, so a 20 cm log of 3 m is 2.61 cft. This is 78.5% of the full-cylinder volume, so do not mix the two rules. A rear photo shows only the log ends, so the length is entered once for the whole load, and the scale (cm per pixel) comes from one of three places, most accurate first:
-  1. **Camera setup**: for a fixed camera, set `rear_audit.pixel_to_cm` (and `rear_audit.log_length_m`) in `config/settings.yaml`; every report then carries `volume_cft` per log, `total_volume_cft` and `metadata.volume`, and the annotated image shows the total.
-  2. **Line drawn on the photo**: on the page choose *Adding: measuring line*, drag along an object of known length that lies level with the log ends (a measuring stick or the truck bed), and enter its real length in cm.
-  3. **Typical log diameter**: enter the tape-measured diameter of the load's median log. This is only as good as those measurements.
+- **Volume (cft)**: each log's volume is the quarter-girth (Hoppus) rule, `(pi * diameter / 4)^2 * length`, so a 20 cm log of 3 m is 2.61 cft. This is 78.5% of the full-cylinder volume, so do not mix the two rules. A rear photo shows only the log ends, so the length is entered once for the whole load, and the scale (cm per pixel) comes from one of four places, most accurate first:
+  1. **Reference board in the photo**: print an ArUco marker of a known size (`python scripts/make_reference_board.py --marker-cm 20 --ids 0 1 2`), hold it flat against the log ends (level with them, not in front of or behind them, and not over a log), measure its black square with a ruler, and set `rear_audit.reference_marker_cm` to that figure. The audit finds the marker and takes the scale from it, outlines it on the annotated image, and the page selects it by default. With several markers it warns when they disagree by more than 8% (a tilted board), and with three or more it ignores one that is far off the others. A marker only gives the right scale for logs at the same depth: logs that stick out look bigger than they are. If the board is configured but not seen, the report says so and falls back to the camera setup.
+  2. **Camera setup**: for a fixed camera, set `rear_audit.pixel_to_cm` (and `rear_audit.log_length_m`) in `config/settings.yaml`; every report then carries `volume_cft` per log, `total_volume_cft` and `metadata.volume`, and the annotated image shows the total.
+  3. **Line drawn on the photo**: on the page choose *Adding: measuring line*, drag along an object of known length that lies level with the log ends (a measuring stick or the truck bed), and enter its real length in cm.
+  4. **Typical log diameter**: enter the tape-measured diameter of the load's median log. This is only as good as those measurements.
 
   Every log is worked out from its own diameter, and the vehicle total is the sum. The page lists each log's diameter (cm) and cft in a table with the vehicle total, and shows the same on hover; the annotated image labels each log `#12 25.0cm / 5.17cft`. The page recomputes everything as logs are added or removed, and **Save checked count** stores the total plus each log's `diameter_cm` and `volume_cft` in the record. Logs with an outline use their own diameter; logs with none (floor logs) are counted at the stack median and reported separately as estimated. Volume grows with the square of the diameter, so a 5% diameter error is about a 10% volume error, and each missed log removes its whole volume. The photo shows one end of each log only, so taper is not measured.
+- **Calibrating the volume against tape-measured loads**: the quarter-girth figure from a photo differs from a tape tally by taper, bark and oval ends. Measure a number of loads by hand (10 or more is a usable minimum), list them in a CSV (`python scripts/calibrate_volume.py --template`), and run `python scripts/calibrate_volume.py tallies.csv`. Each row names a photo (the audit is run on it) or a saved count from the page (its checked logs are used, which is closer to what will be invoiced) and the tape-measured cft. The script prints each load's error, the best single factor, and how far off the corrected volumes are when each load is left out of the fit, then prints two lines for `config/settings.yaml`: `volume_correction_factor` (applied to every log's volume and the total) and `volume_error_pct` (the page then shows the total as a range, for example "likely between 1180.0 and 1320.0 cft (±6%)"). Until these are set the page says there is no error range yet. A factor fitted on a few loads is only a rough guide, and the range is only as good as the loads it was measured on.
 
 ### 2. Docker (CPU)
 
@@ -295,7 +303,7 @@ Static artifacts (annotated snapshots, annotated videos, JSON reports) are mount
 | `POST` | `/analyze/rear-image` | Multipart `file` (+ optional query `session_id`, `force`) | Runs `RearAuditPipeline` and returns `RearAuditReport` fields with `/outputs/...` URLs + `output_urls` |
 | `POST` | `/analyze/stream` | JSON `{"rtsp_url", "max_seconds", "roi_profile", "session_id"}` | Validates `rtsp://`/`rtsps://`/`http://`/`https://`, runs `VideoLoadingPipeline`, and returns `/outputs/...` URLs + `output_urls` |
 | `GET` | `/` | — | Demo page |
-| `POST` | `/corrections/rear` | JSON `{"session_id", "marks", "removed_log_ids"}` plus optional `cm_per_px`, `log_length_m`, `scale_source` | Saves a hand-checked rear count (with its quarter-girth `volume` when the scale and length are given) and, when complete, training labels |
+| `POST` | `/corrections/rear` | JSON `{"session_id", "marks", "removed_log_ids"}` plus optional `cm_per_px`, `log_length_m`, `scale_source` | Saves a hand-checked rear count (with its quarter-girth `volume`, corrected by `volume_correction_factor`, when the scale and length are given) and, when complete, training labels |
 | `POST` | `/analyze/tags` | Multipart `file` | Runs `TagReaderPipeline` and returns tags with `/outputs/...` crop URLs |
 | `POST` | `/live/stream` | JSON as `/analyze/stream` (`max_seconds` optional) | Starts a background live analysis; `409` if one is running |
 | `POST` | `/live/video` | Multipart `file` (+ optional query `roi_profile`) | Starts a background analysis of an uploaded clip |
@@ -325,7 +333,7 @@ All runtime parameters live in [`config/settings.yaml`](config/settings.yaml) an
 
 Observed results on the current local CPU (`torch` CPU, `mode=zero_shot`, `conf_threshold=0.20`) evaluation (`data/outputs/eval/reports/eval_summary.md`) and test suite:
 
-- **Automated Tests**: `88` tests passing across `tests/` (`pytest -v`).
+- **Automated Tests**: `119` tests passing across `tests/` (`pytest -v`).
 - **Rear-View Stack + Floor-Pole Audit** (`RearAuditPipeline` with CLAHE dark-log recovery, missed-log rescue & oblique floor-pole pass):
   - `20261212_133119.jpg`: `52` total (`47` stack, `5` floor marks), `235.88 px` stack median, `1` thin
   - `20261212_133120.jpg`: `52` total (`48` stack, `4` floor marks), `239.21 px` stack median, `2` thin
