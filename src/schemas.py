@@ -51,6 +51,8 @@ class RearLogRecord(BaseModel):
     size_flag: Optional[SizeFlag] = None
     # Set only for detections made by the model; shape-finding has no real confidence.
     confidence: Optional[float] = None
+    # Quarter-girth volume. A floor log has no outline, so it uses the median diameter.
+    volume_cft: Optional[float] = None
 
 
 class RearAuditReport(BaseModel):
@@ -62,6 +64,8 @@ class RearAuditReport(BaseModel):
     median_diameter_px: float
     thin_count: int
     logs: list[RearLogRecord]
+    # Set only when both rear_audit.pixel_to_cm and rear_audit.log_length_m are configured.
+    total_volume_cft: Optional[float] = None
     annotated_image_path: Optional[str] = None
     report_path: Optional[str] = None
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -147,6 +151,32 @@ class RearAuditConfig(BaseModel):
     max_area_ratio: float = Field(default=0.15, gt=0.0, le=1.0)
     thin_diameter_ratio: float = Field(default=0.75, gt=0.0, le=1.0)
     pixel_to_cm: Optional[float] = Field(default=None, gt=0.0)
+    # Logs lying on the truck floor in front of the stack are not part of the load being counted.
+    # Turn this on to detect them, count them and give them the median volume.
+    count_floor_logs: bool = False
+    # One length for every log in the load. With pixel_to_cm it gives the quarter-girth cft.
+    log_length_m: Optional[float] = Field(default=None, gt=0.0)
+    # Side of the black square of a printed ArUco marker placed flat against the log ends.
+    # When set, the marker found in the photo gives the scale in place of pixel_to_cm.
+    reference_marker_cm: Optional[float] = Field(default=None, gt=0.0)
+    reference_marker_dictionary: str = Field(default="DICT_4X4_50", pattern=r"^DICT_[A-Z0-9_]+$")
+    # Only these marker ids count as the reference board; None accepts any id.
+    reference_marker_ids: Optional[list[int]] = Field(default=None, max_length=64)
+    # From scripts/calibrate_volume.py: multiplies every volume so it matches tape-measured loads,
+    # and the typical error left over, which the page shows as a range around the total.
+    volume_correction_factor: float = Field(default=1.0, gt=0.0, le=5.0)
+    volume_error_pct: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+
+
+class LoadsConfig(BaseModel):
+    """How closely the bay-camera count and the phone-photo count of a set must agree."""
+
+    # A set is flagged when the two counts differ by more than the larger of these two.
+    count_tolerance_logs: int = Field(default=1, ge=0)
+    count_tolerance_pct: float = Field(default=5.0, ge=0.0, le=100.0)
+    # Match the logs of each photo with the photo before it, so the new logs of a set are found one
+    # by one instead of by subtracting counts. Off: counts are subtracted.
+    match_photos: bool = True
 
 
 class PathsConfig(BaseModel):
@@ -167,6 +197,7 @@ class AppConfig(BaseModel):
     video: VideoConfig = Field(default_factory=VideoConfig)
     geometry: GeometryConfig = Field(default_factory=GeometryConfig)
     rear_audit: RearAuditConfig = Field(default_factory=RearAuditConfig)
+    loads: LoadsConfig = Field(default_factory=LoadsConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
 
     def video_mode(self) -> str:

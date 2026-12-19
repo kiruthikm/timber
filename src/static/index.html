@@ -48,6 +48,49 @@
                     text-anchor:middle; dominant-baseline:central; pointer-events:none; }
   svg.editor .removed text { fill:#ff8080; }
   svg.editor .preview { stroke:#ffe600; }
+  svg.editor line { stroke-width:3px; vector-effect:non-scaling-stroke; }
+  svg.editor line.ref { stroke:#00d5ff; }
+  svg.editor line.preview { stroke-dasharray:6 5; }
+  .log-table { max-height:320px; overflow:auto; margin-top:8px; }
+  .log-table table { border-collapse:collapse; width:100%; font-size:13px; }
+  .log-table th, .log-table td { padding:4px 8px; border-bottom:1px solid var(--line); text-align:left; }
+  .log-table th { position:sticky; top:0; background:var(--card); }
+  .log-table td.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .log-table tr.total td { font-weight:600; }
+  .volume label { color:var(--muted); font-size:13px; }
+  .chip { display:inline-block; padding:2px 10px; border-radius:10px; font-size:12px; background:#ecebe6; color:var(--muted); }
+  .chip.ok { background:#d9f2e0; color:#1b6b34; }
+  .chip.mismatch, .chip.check_photo, .chip.needs_review { background:#fde2e0; color:var(--bad); }
+  .chip.in_progress, .chip.no_photo, .chip.no_video { background:#fff1c9; color:#7a5b00; }
+  table.sets, table.loads { border-collapse:collapse; width:100%; font-size:14px; }
+  table.sets th, table.sets td, table.loads th, table.loads td { padding:6px 8px; border-bottom:1px solid var(--line);
+                                                               text-align:left; vertical-align:top; }
+  table.sets input[type=number] { font:inherit; width:80px; padding:5px; border:1px solid var(--line); border-radius:6px; }
+  table.sets td.num { font-variant-numeric:tabular-nums; }
+  table.sets .small { color:var(--muted); font-size:12px; }
+  .volume input[type=number] { font:inherit; width:90px; padding:6px; border:1px solid var(--line); border-radius:6px; }
+  .table-wrap { overflow-x:auto; }
+  .check { border:1px solid; border-radius:6px; padding:10px 12px; margin-bottom:12px; }
+  .check ul { margin:6px 0 0 18px; padding:0; }
+  .check .small { font-size:13px; margin-top:6px; }
+  .check.retake { background:#fde2e0; border-color:#e07a72; color:#7d1d15; }
+  .check.note { background:var(--warn-bg); border-color:var(--warn-line); }
+  .check.good { background:#d9f2e0; border-color:#8fcca2; color:#1b6b34; }
+  .chip.retake { background:#fde2e0; color:var(--bad); }
+  table.sets .retake-note { color:var(--bad); font-size:12px; }
+  @media (max-width:600px) {
+    header { padding:12px 16px; flex-wrap:wrap; }
+    main { padding:14px 10px 40px; }
+    button, select, input[type=text], input[type=number] { min-height:44px; font-size:16px; }
+    nav button { flex:1 1 45%; }
+    /* On a phone each set is a card, with its cells stacked and labelled. */
+    table.sets, table.sets tbody, table.sets tr, table.sets td { display:block; width:100%; }
+    table.sets thead { display:none; }
+    table.sets tr { border:1px solid var(--line); border-radius:8px; margin-bottom:10px; padding:6px 10px; }
+    table.sets td { border:none; padding:6px 0; }
+    table.sets td::before { content:attr(data-label); display:block; font-size:12px; color:var(--muted); }
+    table.sets input[type=file] { max-width:100%; }
+  }
 </style>
 </head>
 <body>
@@ -58,6 +101,7 @@
 <main>
   <nav role="tablist">
     <button role="tab" data-tab="rear" aria-selected="true">Rear stack photo</button>
+    <button role="tab" data-tab="loads" aria-selected="false">Truck loads</button>
     <button role="tab" data-tab="tags" aria-selected="false">Yard tags photo</button>
     <button role="tab" data-tab="video" aria-selected="false">Loading video</button>
     <button role="tab" data-tab="live" aria-selected="false">Live camera</button>
@@ -73,6 +117,28 @@
       <div class="error" hidden></div>
     </form>
     <div id="rear-result"></div>
+  </section>
+
+  <section id="tab-loads" hidden>
+    <form class="card" id="load-form">
+      <div class="row">
+        <input type="text" id="load-plate" placeholder="Truck plate, e.g. TN 01 AB 1234" maxlength="40" required>
+        <label>Each phone photo shows
+          <select id="load-scope">
+            <option value="cumulative">the whole stack so far</option>
+            <option value="set_only">only the logs of its own set</option>
+          </select></label>
+        <button class="primary">Start load</button>
+      </div>
+      <p class="hint">A load is one truck, loaded in sets (rounds). The bay camera counts each set; after each set, take a
+        phone photo of the rear of the stack. This page compares the two counts set by set, so a set that was missed or
+        counted twice shows up while the truck is still here.</p>
+      <div class="error" hidden></div>
+    </form>
+    <div id="load-list"></div>
+    <div id="load-message" class="error" hidden></div>
+    <div id="load-detail"></div>
+    <div id="load-photo"></div>
   </section>
 
   <section id="tab-tags" hidden>
@@ -94,6 +160,9 @@
         <label>Camera angle <select class="roi"></select></label>
         <button class="primary">Analyze video</button>
       </div>
+      <div class="row" style="margin-top:10px">
+        <label>Count into <select class="load-pick"></select> <select class="set-pick" hidden></select></label>
+      </div>
       <p class="hint">Frames appear as they are analyzed. On a computer without a GPU this is slower than playback.</p>
       <div class="error" hidden></div>
     </form>
@@ -105,6 +174,9 @@
         <input type="text" id="live-url" placeholder="rtsp://user:password@camera-address:554/stream" required>
         <label>Camera angle <select class="roi"></select></label>
         <button class="primary">Start live view</button>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <label>Count into <select class="load-pick"></select> <select class="set-pick" hidden></select></label>
       </div>
       <p class="hint">Takes an RTSP or HTTP camera address. A phone camera app that serves a video address also works.</p>
       <div class="error" hidden></div>
@@ -140,6 +212,25 @@ function el(tag, attrs = {}, ...children) {
 const stat = (value, label) => el("div", {class: "stat"}, el("b", {}, String(value)), el("span", {}, label));
 const warn = (text) => el("div", {class: "warn"}, text);
 const picture = (src, alt) => el("a", {href: src, target: "_blank"}, el("img", {class: "full", src, alt}));
+
+// What to fix in a photo (blur, darkness, cut-off stack, no board), from the server's photo checks.
+const CHECK_LABELS = {blurry: "blurry", too_dark: "too dark", stack_cut_off: "stack cut off", board_missing: "no board",
+  board_tilted: "board tilted", glare: "glare", low_resolution: "low resolution", logs_small: "logs small"};
+const needsRetake = (checks) => (checks || []).some((check) => check.severity === "retake");
+function photoChecksNode(checks) {
+  const retake = (checks || []).filter((check) => check.severity === "retake");
+  const notes = (checks || []).filter((check) => check.severity !== "retake");
+  if (!retake.length && !notes.length) return el("div", {class: "check good"}, "No photo problems found (blur, darkness, cut-off stack).");
+  const parts = [];
+  if (retake.length) {
+    parts.push(el("b", {}, "Retake this photo"), el("ul", {}, ...retake.map((check) => el("li", {}, check.message))));
+  }
+  if (notes.length) {
+    parts.push(el("div", {class: "small"}, retake.length ? "Also worth knowing:" : "Worth knowing:"),
+      el("ul", {}, ...notes.map((check) => el("li", {}, check.message))));
+  }
+  return el("div", {class: `check ${retake.length ? "retake" : "note"}`}, ...parts);
+}
 
 async function api(url, options) {
   const response = await fetch(url, options);
@@ -186,6 +277,7 @@ document.querySelectorAll("nav button").forEach((button) => {
       $(`tab-${other.dataset.tab}`).hidden = !selected;
     });
     $("monitor").hidden = !(hasSession && ["video", "live"].includes(button.dataset.tab));
+    if (button.dataset.tab === "loads" || ["video", "live"].includes(button.dataset.tab)) refreshLoads();
   });
 });
 
@@ -196,9 +288,15 @@ async function countRear(force) {
     showNoStack(data);
     return;
   }
+  $("rear-result").replaceChildren(...rearResultNodes(data));
+}
+
+// The draft count, its warnings and the editor, for a photo that looks like a log stack.
+function rearResultNodes(data, onSaved) {
   const methods = data.metadata.detection_method;
   const shapeOnly = methods.total - methods.primary;
   const nodes = [warn("Draft count. Check it on the photo below, then save the checked count.")];
+  if (data.metadata.photo_checks) nodes.unshift(photoChecksNode(data.metadata.photo_checks));
   const skipped = data.metadata.model_skipped;
   if (skipped) {
     nodes.push(warn("The AI model did not run because this computer is low on memory. Every mark comes from "
@@ -213,11 +311,11 @@ async function countRear(force) {
   }
   nodes.push(
     rearEditor(data, [stat(skipped ? "not run" : methods.primary, "found by AI model"),
-      stat(shapeOnly, "found by shape only")]),
+      stat(shapeOnly, "found by shape only")], onSaved),
     el("p", {},
       el("a", {href: data.annotated_image_path, target: "_blank"}, "Open annotated image"), " · ",
       el("a", {href: data.report_path, target: "_blank"}, "Open full report (JSON)")));
-  $("rear-result").replaceChildren(...nodes);
+  return nodes;
 }
 
 onSubmit("rear-form", () => countRear(false));
@@ -252,7 +350,7 @@ function svgEl(tag, attrs = {}, ...children) {
 }
 
 // Editable view of a rear result: click to remove, restore or add a log; drag to draw one.
-function rearEditor(data, extraStats) {
+function rearEditor(data, extraStats, onSaved) {
   const width = data.metadata.image_width;
   const height = data.metadata.image_height;
   const typical = data.median_diameter_px || Math.min(width, height) * 0.07;
@@ -263,17 +361,145 @@ function rearEditor(data, extraStats) {
 
   const layer = svgEl("g");
   const preview = svgEl("circle", {class: "preview", r: 0});
+  const previewLine = svgEl("line", {class: "preview", visibility: "hidden"});
+  const refLine = svgEl("line", {class: "ref", visibility: "hidden"});
   const svg = svgEl("svg", {class: "editor", viewBox: `0 0 ${width} ${height}`},
-    svgEl("image", {href: data.source_image_url, width, height}), layer, preview);
+    svgEl("image", {href: data.source_image_url, width, height}), layer, refLine, preview, previewLine);
+  let ref = null;  // the measuring line, in photo pixels
 
   const total = stat(0, "logs (draft)");
   const stack = stat(0, "in the stack");
   const floor = stat(0, "on the floor");
   const thin = stat(0, "thin (stack only)");
+  const volumeStat = stat("–", "cft, whole vehicle");
+  // Logs lying on the truck floor are not counted unless the server is set to count them.
+  const withFloor = data.metadata.count_floor_logs !== false;
   const kind = el("select", {},
-    el("option", {value: "stack"}, "stack log"), el("option", {value: "floor"}, "floor log"));
+    el("option", {value: "stack"}, "stack log"),
+    ...(withFloor ? [el("option", {value: "floor"}, "floor log")] : []),
+    el("option", {value: "measure"}, "measuring line (for the scale)"));
   const save = el("button", {type: "button", class: "primary"}, "Save checked count");
   const status = el("span", {});
+
+  // Volume: quarter-girth rule, (pi * diameter / 4)^2 * length, one length for the whole load.
+  const CFT_PER_M3 = 35.3146667;
+  const FT_PER_M = 3.280839895;
+  const quarterGirthCft = (cm, metres) => (Math.PI * cm / 100 / 4) ** 2 * metres * CFT_PER_M3;
+  const lengthInput = el("input", {type: "number", min: "0", step: "0.1"});
+  const unit = el("select", {}, el("option", {value: "ft"}, "ft"), el("option", {value: "m"}, "m"));
+  const scaleMode = el("select", {});
+  // A printed board seen in this photo comes first, so it is the scale chosen unless changed.
+  const board = (data.metadata.scale || {}).source === "reference_board" ? data.metadata.scale : null;
+  if (board) scaleMode.append(el("option", {value: "board"}, `reference board in the photo (${board.board.marker_count} found)`));
+  if (data.metadata.pixel_to_cm) scaleMode.append(el("option", {value: "camera"}, "camera setup"));
+  scaleMode.append(el("option", {value: "reference"}, "line drawn on the photo"),
+    el("option", {value: "typical"}, "typical log diameter"));
+  const scaleInput = el("input", {type: "number", min: "0", step: "0.1"});
+  const scaleLabel = el("label", {});
+  const volumeNote = el("p", {class: "hint"});
+  try {
+    lengthInput.value = localStorage.getItem("timber.length") || "";
+    unit.value = localStorage.getItem("timber.unit") || "ft";
+  } catch (error) { /* a private window may block storage; the page works without it */ }
+  if (data.metadata.log_length_m) {
+    lengthInput.value = String(data.metadata.log_length_m);
+    unit.value = "m";
+  }
+  // From scripts/calibrate_volume.py: the fit to tape-measured loads and the error left over.
+  const factor = data.metadata.volume_correction_factor > 0 ? data.metadata.volume_correction_factor : 1;
+  const errorPct = data.metadata.volume_error_pct;
+
+  function volumeNow(kept) {
+    const metres = parseFloat(lengthInput.value) / (unit.value === "ft" ? FT_PER_M : 1);
+    const sizes = kept.filter((mark) => mark.location === "stack" && mark.d).map((mark) => mark.d)
+      .sort((a, b) => a - b);
+    const mid = sizes.length >> 1;
+    const median = !sizes.length ? null : sizes.length % 2 ? sizes[mid] : (sizes[mid - 1] + sizes[mid]) / 2;
+    const entered = parseFloat(scaleInput.value);
+    let cmPerPx = null;
+    if (scaleMode.value === "board") {
+      cmPerPx = board.cm_per_px;
+    } else if (scaleMode.value === "camera") {
+      cmPerPx = data.metadata.pixel_to_cm;
+    } else if (entered > 0 && scaleMode.value === "reference" && ref) {
+      cmPerPx = entered / (Math.hypot(ref.x2 - ref.x1, ref.y2 - ref.y1) || NaN);
+    } else if (entered > 0 && scaleMode.value === "typical" && median) {
+      cmPerPx = entered / median;
+    }
+    if (!(metres > 0) || !(cmPerPx > 0) || (kept.some((mark) => !mark.d) && !median)) return null;
+    // Every log is worked out from its own diameter; only a log with no outline uses the median.
+    const items = kept.map((mark) => {
+      const cm = (mark.d || median) * cmPerPx;
+      return {mark, cm, cft: quarterGirthCft(cm, metres) * factor, estimated: !mark.d};
+    });
+    let totalCft = 0, estimated = 0, estimatedCount = 0;
+    for (const item of items) {
+      totalCft += item.cft;
+      if (item.estimated) { estimated += item.cft; estimatedCount += 1; }
+    }
+    return {metres, cmPerPx, median, totalCft, estimated, estimatedCount, items};
+  }
+
+  const tableSummary = el("summary", {}, "Volume of each log");
+  const logTable = el("div", {class: "log-table"});
+  const tableBox = el("details", {class: "card", open: ""}, tableSummary, logTable);
+  tableBox.hidden = true;
+
+  function renderTable(v) {
+    tableBox.hidden = !v;
+    if (!v) return;
+    tableSummary.textContent = `Volume of each log · vehicle total ${v.totalCft.toFixed(1)} cft`;
+    const head = el("tr", {}, ...["#", "Where", "Diameter (cm)", "Volume (cft)", "Basis"].map((name) => el("th", {}, name)));
+    const rows = v.items.map((item, index) => el("tr", {},
+      el("td", {}, String(index + 1)),
+      el("td", {}, item.mark.location),
+      el("td", {class: "num"}, item.cm.toFixed(1)),
+      el("td", {class: "num"}, item.cft.toFixed(2)),
+      el("td", {}, item.estimated ? "median size (draw its end to measure it)"
+        : item.mark.added ? "drawn by you" : "measured")));
+    const foot = el("tr", {class: "total"},
+      el("td", {colspan: "3"}, `Vehicle total · ${v.items.length} logs · ${v.metres.toFixed(2)} m each`),
+      el("td", {class: "num"}, v.totalCft.toFixed(2)), el("td", {}));
+    logTable.replaceChildren(el("table", {}, el("thead", {}, head), el("tbody", {}, ...rows, foot)));
+  }
+
+  function updateVolume(kept) {
+    const mode = scaleMode.value;
+    scaleInput.hidden = scaleLabel.hidden = mode === "camera" || mode === "board";
+    scaleLabel.textContent = mode === "reference" ? "Real length of the line (cm)" : "Typical log diameter (cm)";
+    const v = volumeNow(kept);
+    show(volumeStat, v ? v.totalCft.toFixed(1) : "–");
+    if (v) {
+      const range = errorPct > 0
+        ? ` · likely between ${(v.totalCft * (1 - errorPct / 100)).toFixed(1)} and ${(v.totalCft * (1 + errorPct / 100)).toFixed(1)} cft (±${errorPct}%)`
+        : " · no error range yet: compare some loads with tape tallies (scripts/calibrate_volume.py)";
+      volumeNote.textContent = `Scale ${v.cmPerPx.toFixed(4)} cm per pixel · median log ${v.median ? (v.median * v.cmPerPx).toFixed(1) : "?"} cm`
+        + (factor !== 1 ? ` · volumes multiplied by ${factor} (fit to tape-measured loads)` : "")
+        + range
+        + (v.estimatedCount ? ` · ${v.estimatedCount} log(s) with no outline are counted at the median size`
+          + ` (${v.estimated.toFixed(1)} cft of the total)` : "");
+    } else if (mode === "reference" && !ref) {
+      volumeNote.textContent = "Choose Adding: measuring line, then drag along an object of known length that "
+        + "lies level with the log ends (a measuring stick, for example), and enter its real length.";
+    } else {
+      volumeNote.textContent = "Enter the log length and the scale to get the volume.";
+    }
+    // Why the scale may be wrong: markers that disagree, or a board that was expected but not seen.
+    const scaleWarning = (data.metadata.scale || {}).warning;
+    if (scaleWarning && (mode === "board" || !board)) volumeNote.textContent += ` · ${scaleWarning}`;
+    renderTable(v);
+    return v;
+  }
+
+  function persistVolumeInputs() {
+    try {
+      localStorage.setItem("timber.length", lengthInput.value);
+      localStorage.setItem("timber.unit", unit.value);
+    } catch (error) { /* optional convenience only */ }
+  }
+  for (const control of [lengthInput, unit, scaleMode, scaleInput]) {
+    control.addEventListener("input", () => { persistVolumeInputs(); draw(); });
+  }
 
   const show = (box, value) => { box.firstChild.textContent = String(value); };
 
@@ -283,6 +509,10 @@ function rearEditor(data, extraStats) {
     show(stack, kept.filter((mark) => mark.location === "stack").length);
     show(floor, kept.filter((mark) => mark.location === "floor").length);
     show(thin, kept.filter((mark) => mark.thin).length);
+    const v = updateVolume(kept);
+    const info = new Map((v ? v.items : []).map((item, index) => [item.mark, {...item, number: index + 1}]));
+    refLine.setAttribute("visibility", ref ? "visible" : "hidden");
+    if (ref) for (const key of ["x1", "y1", "x2", "y2"]) refLine.setAttribute(key, ref[key]);
     let number = 0;  // only kept logs are numbered, so the last number equals the count
     layer.replaceChildren(...marks.map((mark) => {
       const names = [mark.location, mark.thin && "thin", mark.added && "added",
@@ -290,7 +520,13 @@ function rearEditor(data, extraStats) {
       const radius = mark.d ? mark.d / 2 : typical * 0.16;
       const label = svgEl("text", {x: mark.x, y: mark.y, "font-size": typical * 0.26});
       label.textContent = mark.removed ? "✕" : String(++number);
-      return svgEl("g", {class: names}, svgEl("circle", {cx: mark.x, cy: mark.y, r: radius}), label);
+      const parts = [svgEl("circle", {cx: mark.x, cy: mark.y, r: radius}), label];
+      const item = info.get(mark);  // hover a log to see its own diameter and volume
+      if (item) {
+        parts.push(svgEl("title", {}, `#${item.number} · ${item.cm.toFixed(1)} cm · ${item.cft.toFixed(2)} cft`
+          + (item.estimated ? " (estimated at the median size)" : "")));
+      }
+      return svgEl("g", {class: names}, ...parts);
     }));
   }
 
@@ -328,23 +564,44 @@ function rearEditor(data, extraStats) {
     dragged = false;
     svg.setPointerCapture(event.pointerId);
   });
+  const clearPreview = () => {
+    preview.setAttribute("r", 0);
+    previewLine.setAttribute("visibility", "hidden");
+  };
   svg.addEventListener("pointermove", (event) => {
     if (!start) return;
     dragged = dragged || Math.hypot(event.clientX - start.x, event.clientY - start.y) > 6;
     if (!dragged) return;
     const point = toImage(event);
+    if (kind.value === "measure") {
+      previewLine.setAttribute("visibility", "visible");
+      for (const [key, value] of [["x1", start.point.x], ["y1", start.point.y], ["x2", point.x], ["y2", point.y]]) {
+        previewLine.setAttribute(key, value);
+      }
+      return;
+    }
     preview.setAttribute("cx", start.point.x);
     preview.setAttribute("cy", start.point.y);
     preview.setAttribute("r", Math.hypot(point.x - start.point.x, point.y - start.point.y));
   });
-  svg.addEventListener("pointercancel", () => { start = null; preview.setAttribute("r", 0); });
+  svg.addEventListener("pointercancel", () => { start = null; clearPreview(); });
   svg.addEventListener("pointerup", (event) => {
     if (!start) return;
     const {point} = start;
     start = null;
-    preview.setAttribute("r", 0);
+    clearPreview();
     const inside = point.x >= 0 && point.y >= 0 && point.x <= width && point.y <= height;
     if (!inside) return;
+    if (kind.value === "measure") {
+      // The line only sets the scale; it is not a log, so it is not an edit of the count.
+      if (dragged) {
+        const end = toImage(event);
+        ref = {x1: point.x, y1: point.y, x2: end.x, y2: end.y};
+        scaleMode.value = "reference";
+        draw();
+      }
+      return;
+    }
     if (dragged) {
       const end = toImage(event);
       add(point.x, point.y, 2 * Math.hypot(end.x - point.x, end.y - point.y));
@@ -358,6 +615,7 @@ function rearEditor(data, extraStats) {
     save.disabled = true;
     status.textContent = "Saving…";
     try {
+      const v = volumeNow(marks.filter((mark) => !mark.removed));
       const result = await api("/corrections/rear", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
@@ -368,14 +626,18 @@ function rearEditor(data, extraStats) {
             x: mark.x, y: mark.y, diameter_px: mark.d, location: mark.location,
             source: mark.added ? "added" : "detected",
           })),
+          ...(v ? {cm_per_px: v.cmPerPx, log_length_m: v.metres,
+            scale_source: {board: "reference_board", camera: "camera", reference: "reference", typical: "typical_diameter"}[scaleMode.value]} : {}),
         }),
       });
       total.lastChild.textContent = "logs (checked)";
-      status.replaceChildren(`Saved: ${result.total} logs. `,
+      status.replaceChildren(`Saved: ${result.total} logs`,
+        result.volume ? ` · ${result.volume.total_cft.toFixed(1)} cft. ` : ". ",
         el("a", {href: result.saved_url, target: "_blank"}, "Open record"),
         result.labels_url ? " · Training labels saved too."
           : ` · No training labels yet: ${result.unsized} log(s) have no outline. Click each blue dot to `
             + "remove it, then drag a circle over that log's end and save again.");
+      if (onSaved) onSaved(result);
     } catch (error) {
       status.textContent = `Not saved: ${error.message}`;
     } finally {
@@ -385,11 +647,19 @@ function rearEditor(data, extraStats) {
 
   draw();
   return el("div", {},
-    el("div", {class: "stats"}, total, stack, floor, thin, ...extraStats),
+    el("div", {class: "stats"}, total, ...(withFloor ? [stack, floor] : []), thin, volumeStat, ...extraStats),
     el("p", {class: "hint"}, "Click a mark to remove it (click again to restore). Click a missed log to add it, "
       + "or drag from its centre to its edge to draw it to size."),
+    el("div", {class: "card volume"},
+      el("div", {class: "row"},
+        el("label", {}, "Log length "), lengthInput, unit,
+        el("label", {style: "margin-left:12px"}, "Scale from "), scaleMode, scaleLabel, scaleInput),
+      volumeNote,
+      el("p", {class: "hint"}, "Volume uses each log's own measured diameter. For the best accuracy, place a printed "
+        + "reference board (or draw a measuring line over an object of known length) level with the log ends; a typical diameter is only as good as the "
+        + "tape measurements behind it, and an error in diameter is doubled in the volume.")),
     el("div", {class: "row", style: "margin:10px 0"}, el("label", {}, "Adding: ", kind), save, status),
-    svg);
+    svg, tableBox);
 }
 
 function tagNodes(data) {
@@ -423,6 +693,89 @@ onSubmit("tags-form", async () => {
 let hasSession = false;
 let polling = false;
 let shownFrames = -1;
+
+// ---- Truck loads (rendering)
+// A truck is loaded in sets. Each set has the bay camera's count and a phone photo; the server compares them.
+const LOAD_STATUS = {empty: "no sets yet", in_progress: "in progress", needs_review: "needs review", ok: "all sets agree"};
+const SET_STATUS = {ok: "agree", mismatch: "check", check_photo: "check photo", no_video: "no camera count",
+  no_photo: "waiting for photo", empty: "empty"};
+const chip = (status, labels) => el("span", {class: `chip ${status}`}, labels[status] || status);
+const signed = (n) => (n === null || n === undefined ? "–" : n > 0 ? `+${n}` : String(n));
+
+// How a set's new-log count was found, and the picture that shows which logs are new.
+function newLogsNote(result, set) {
+  const notes = [];
+  if (result.new_by === "match") {
+    const by = result.new_by_subtraction;
+    notes.push(el("div", {class: "small"}, "found by matching the logs of the two photos"
+      + (by !== null && by !== undefined && by !== result.photo_new_count ? ` (subtracting counts gives ${by})` : "")));
+  } else if (result.new_by === "subtraction") {
+    notes.push(el("div", {class: "small"}, "counts subtracted"));
+  }
+  if (result.lost_count) {
+    notes.push(el("div", {class: "small"}, `${result.lost_count} earlier log(s) not found again`));
+  }
+  if (set.match && set.match.overlay) {
+    notes.push(el("div", {class: "small"}, el("a", {href: `/outputs/${set.match.overlay}`, target: "_blank"},
+      "see which logs are new")));
+  }
+  return notes;
+}
+
+function loadView(data, actions) {
+  const report = data.report;
+  const byIndex = new Map(report.sets.map((result) => [result.index, result]));
+  const volume = report.volume_cft === null ? "–" : report.volume_cft.toFixed(1);
+  const head = el("tr", {}, ...["Set", "Bay camera count", "Phone photo", "New in this set", "Photo − camera", "Status"]
+    .map((name) => el("th", {}, name)));
+  const rows = data.sets.map((set) => {
+    const result = byIndex.get(set.index) || {};
+    const countBox = el("input", {type: "number", min: "0", step: "1", "aria-label": `Camera count, set ${set.index}`});
+    countBox.value = set.video ? String(set.video.count) : "";
+    const saveCount = el("button", {type: "button"}, "Save");
+    saveCount.addEventListener("click", () => actions.saveVideo(set.index, countBox.value));
+    const photoBox = el("input", {type: "file", accept: "image/*", "aria-label": `Photo, set ${set.index}`});
+    const retake = set.photo ? (set.photo.checks || []).filter((check) => check.severity === "retake") : [];
+    const sendPhoto = el("button", retake.length ? {type: "button", class: "primary"} : {type: "button"},
+      set.photo ? "Retake" : "Count photo");
+    sendPhoto.addEventListener("click", () => actions.uploadPhoto(set.index, photoBox));
+    const photoNote = set.photo
+      ? el("div", {class: "small"}, `${set.photo.count} logs in the photo · ${set.photo.checked ? "checked" : "draft, not checked yet"}`)
+      : el("div", {class: "small"}, "no photo yet");
+    const photoProblem = retake.length
+      ? el("div", {class: "retake-note", title: retake.map((check) => check.message).join(" ")},
+        `Retake: ${retake.map((check) => CHECK_LABELS[check.code] || check.code).join(", ")}`)
+      : "";
+    const newVolume = result.photo_new_volume_cft === null || result.photo_new_volume_cft === undefined
+      ? "" : ` · ${result.photo_new_volume_cft.toFixed(1)} cft`;
+    return el("tr", {},
+      el("td", {"data-label": "Set"}, String(set.index)),
+      el("td", {"data-label": "Bay camera count"}, countBox, " ", saveCount,
+        set.video && set.video.source === "session" ? el("div", {class: "small"}, "from a video analysis") : ""),
+      el("td", {"data-label": "Phone photo"}, photoBox, " ", sendPhoto, photoNote, photoProblem),
+      el("td", {class: "num", "data-label": "New in this set"}, result.photo_new_count === null || result.photo_new_count === undefined
+        ? "–" : `${result.photo_new_count}${newVolume}`, ...newLogsNote(result, set)),
+      el("td", {class: "num", "data-label": "Photo − camera"}, signed(result.difference)),
+      el("td", {"data-label": "Status"}, chip(result.status || "empty", SET_STATUS), el("div", {class: "small"}, result.message || "")));
+  });
+  const addSet = el("button", {type: "button"}, "Add next set");
+  addSet.addEventListener("click", () => actions.addSet());
+  return [
+    el("div", {class: "card"},
+      el("h3", {style: "margin:0 0 8px"}, `${data.plate} `, chip(report.status, LOAD_STATUS)),
+      el("p", {class: "hint", style: "margin:0 0 12px"}, report.message),
+      el("div", {class: "stats"},
+        stat(report.photo_total, "logs by phone photo"), stat(report.video_total, "logs by bay camera"),
+        stat(signed(report.difference), "photo − camera"), stat(volume, "cft by photo")),
+      data.sets.length ? el("div", {class: "table-wrap"}, el("table", {class: "sets"}, el("thead", {}, head), el("tbody", {}, ...rows)))
+        : el("p", {class: "hint"}, "No sets yet. Add the first set when loading starts."),
+      el("div", {class: "row", style: "margin-top:12px"}, addSet,
+        el("span", {class: "hint", style: "margin:0"}, data.photo_scope === "cumulative"
+          ? "Each photo shows the whole stack, so a set's new logs are the ones not already in the previous photo."
+          : "Each photo shows only its own set's logs."))),
+  ];
+}
+// ---- end truck loads (rendering)
 
 function render(session) {
   const running = session.status === "starting" || session.status === "running";
@@ -484,8 +837,134 @@ function watch(session) {
 
 const roi = (form) => form.querySelector(".roi").value || null;
 
+// ---- Truck loads (page behaviour)
+let loadRows = [];
+let openLoadId = null;
+const JSON_HEADERS = {"Content-Type": "application/json"};
+
+function loadMessage(text) {
+  $("load-message").textContent = text;
+  $("load-message").hidden = !text;
+}
+
+function renderLoadList() {
+  const rows = loadRows.map((row) => {
+    const open = el("button", {type: "button"}, "Open");
+    open.addEventListener("click", () => { openLoadId = row.load_id; $("load-photo").replaceChildren(); refreshLoads(); });
+    return el("tr", {},
+      el("td", {}, row.plate), el("td", {}, row.created_at.replace("T", " ")), el("td", {}, String(row.sets)),
+      el("td", {}, `${row.photo_total} photo / ${row.video_total} camera`), el("td", {}, chip(row.status, LOAD_STATUS)),
+      el("td", {}, open));
+  });
+  $("load-list").replaceChildren(loadRows.length
+    ? el("div", {class: "card"}, el("div", {class: "table-wrap"}, el("table", {class: "loads"},
+      el("thead", {}, el("tr", {}, ...["Truck", "Started", "Sets", "Logs", "Status", ""].map((name) => el("th", {}, name)))),
+      el("tbody", {}, ...rows))))
+    : el("p", {class: "hint"}, "No loads yet."));
+}
+
+async function showLoad(id) {
+  const data = await api(`/loads/${encodeURIComponent(id)}`);
+  $("load-detail").replaceChildren(...loadView(data, loadActions(id)));
+}
+
+async function refreshLoads() {
+  loadMessage("");
+  try {
+    loadRows = (await api("/loads")).loads;
+    if (openLoadId && !loadRows.some((row) => row.load_id === openLoadId)) openLoadId = null;
+    renderLoadList();
+    refreshPickers();
+    if (openLoadId) await showLoad(openLoadId);
+    else $("load-detail").replaceChildren();
+  } catch (error) {
+    loadMessage(error.message);
+  }
+}
+
+function loadActions(id) {
+  const base = `/loads/${encodeURIComponent(id)}`;
+  const attempt = async (work) => {
+    try { loadMessage(""); await work(); } catch (error) { loadMessage(error.message); }
+  };
+  return {
+    addSet: () => attempt(async () => { await api(`${base}/sets`, {method: "POST"}); await refreshLoads(); }),
+    saveVideo: (index, value) => attempt(async () => {
+      if (value === "" || !(Number(value) >= 0)) throw new Error("Type the number of logs the camera counted.");
+      await api(`${base}/sets/${index}/video`, {method: "PUT", headers: JSON_HEADERS,
+        body: JSON.stringify({count: Math.round(Number(value))})});
+      await refreshLoads();
+    }),
+    uploadPhoto: (index, input) => attempt(async () => {
+      if (!input.files.length) throw new Error("Choose the photo of this set first.");
+      const body = new FormData();
+      body.append("file", input.files[0]);
+      $("load-photo").replaceChildren(el("p", {class: "hint"}, "Counting the logs in the photo…"));
+      const data = await api(`/analyze/rear-image?load_id=${encodeURIComponent(id)}&set_index=${index}`, {method: "POST", body});
+      if (data.metadata.stack_rejected) {
+        $("load-photo").replaceChildren(warn("This does not look like a photo of a log stack, so it was not used for set "
+          + `${index}. Take the photo again from behind the truck.`));
+        return;
+      }
+      const retake = needsRetake(data.metadata.photo_checks);
+      $("load-photo").replaceChildren(
+        el("h3", {}, retake ? `Set ${index}: retake this photo` : `Set ${index}: check the photo count`),
+        warn(retake
+          ? `Attached to set ${index} as a draft, but the photo has a problem. Take it again if the truck is still here; `
+            + "otherwise fix the marks and save the checked count."
+          : `Attached to set ${index} as a draft. Fix any wrong marks, then save the checked count to confirm it.`),
+        ...rearResultNodes(data, () => refreshLoads()));
+      $("load-photo").scrollIntoView({behavior: "smooth", block: "start"});
+      await refreshLoads();
+    }),
+  };
+}
+
+onSubmit("load-form", async () => {
+  const created = await api("/loads", {method: "POST", headers: JSON_HEADERS,
+    body: JSON.stringify({plate: $("load-plate").value, photo_scope: $("load-scope").value})});
+  $("load-plate").value = "";
+  openLoadId = created.load_id;
+  $("load-photo").replaceChildren();
+  await refreshLoads();
+});
+
+// The video and live forms can count straight into a set of a load.
+function syncSetPicker(loadPick) {
+  const setPick = loadPick.parentNode.querySelector("select.set-pick");
+  const row = loadRows.find((item) => item.load_id === loadPick.value);
+  setPick.hidden = !row || row.sets === 0;
+  if (setPick.hidden) return;
+  const keep = setPick.value;
+  setPick.replaceChildren(...Array.from({length: row.sets}, (_, i) => el("option", {value: String(i + 1)}, `set ${i + 1}`)));
+  setPick.value = keep && Number(keep) <= row.sets ? keep : String(row.sets);
+}
+
+function refreshPickers() {
+  document.querySelectorAll("select.load-pick").forEach((select) => {
+    const keep = select.value;
+    select.replaceChildren(el("option", {value: ""}, "not part of a load"),
+      ...loadRows.map((row) => el("option", {value: row.load_id}, `${row.plate} (${row.sets} sets)`)));
+    select.value = loadRows.some((row) => row.load_id === keep) ? keep : "";
+    syncSetPicker(select);
+  });
+}
+
+function loadTarget(form) {
+  const load = form.querySelector(".load-pick").value;
+  const picker = form.querySelector(".set-pick");
+  return load && !picker.hidden && picker.value ? {load_id: load, set_index: Number(picker.value)} : null;
+}
+
+document.querySelectorAll("select.load-pick").forEach((select) => select.addEventListener("change", () => syncSetPicker(select)));
+// ---- end truck loads (page behaviour)
+
 onSubmit("video-form", async (form) => {
-  const query = roi(form) ? `?roi_profile=${encodeURIComponent(roi(form))}` : "";
+  const params = new URLSearchParams();
+  if (roi(form)) params.set("roi_profile", roi(form));
+  const target = loadTarget(form);
+  if (target) { params.set("load_id", target.load_id); params.set("set_index", String(target.set_index)); }
+  const query = params.toString() ? `?${params}` : "";
   watch(await api(`/live/video${query}`, {method: "POST", body: fileBody("video-file")}));
 });
 
@@ -493,7 +972,7 @@ onSubmit("live-form", async (form) => {
   watch(await api("/live/stream", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({rtsp_url: $("live-url").value, roi_profile: roi(form)}),
+    body: JSON.stringify({rtsp_url: $("live-url").value, roi_profile: roi(form), ...(loadTarget(form) || {})}),
   }));
 });
 
@@ -512,6 +991,8 @@ document.querySelectorAll("select.roi").forEach((select) => {
     el("option", {value: "portrait_side"}, "Side, portrait"),
     el("option", {value: "overhead"}, "Overhead"));
 });
+
+refreshLoads();
 
 api("/health")
   .then((data) => {

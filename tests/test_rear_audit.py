@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -16,11 +17,16 @@ from src.detector import DetectionOutput, TimberDetector
 from src.rear_audit import (
     RearAuditPipeline,
     _LogCandidate,
+    _RESCUE_STARTS,
     _looks_like_log_stack,
+    _free_space_seeds,
     _is_overlapping_candidate,
+    _prepare_snap_image,
+    _snap_outline,
     load_image_bgr,
 )
 from src.schemas import AppConfig, RearAuditReport
+from src.volume import quarter_girth_cft
 
 
 class _MockRearDetector:
@@ -114,6 +120,278 @@ def test_rear_audit_pipeline_detects_thin_logs_and_writes_outputs(tmp_path: Path
     assert parsed["total_count"] == 4
     assert parsed["thin_count"] == 1
     assert parsed["metadata"]["hybrid_fallback_used"] is False
+
+
+def _grid_scene(missing_log: bool) -> tuple[np.ndarray, list[_LogCandidate]]:
+    """A 3x3 grid of lit log ends on dark gaps. The middle one is a faint log or an empty gap.
+
+    Returns the photo and the eight outer logs as already-accepted candidates.
+    """
+    image = np.full((700, 700, 3), 28, dtype=np.uint8)
+    radius, centres = 70, [(160 + 170 * i, 160 + 170 * j) for j in range(3) for i in range(3)]
+    existing: list[_LogCandidate] = []
+    for cx, cy in centres:
+        is_middle = (cx, cy) == (330, 330)
+        if is_middle and not missing_log:
+            continue  # an empty gap
+        shade = 95 if is_middle else 150  # the middle log is dimmer, so the circle finders skip it
+        cv2.circle(image, (cx, cy), radius, (shade * 0.8, shade * 0.9, shade), -1, cv2.LINE_AA)
+        cv2.circle(image, (cx, cy), 48, (shade * 0.6, shade * 0.7, shade * 0.8), 2, cv2.LINE_AA)  # growth ring
+        if not is_middle:
+            existing.append(
+                _LogCandidate(
+                    center_xy=(float(cx), float(cy)),
+                    diameter_px=2.0 * radius,
+                    circularity=0.9,
+                    area_px=math.pi * radius * radius,
+                    confidence=0.45,
+                    method="hough",
+                )
+            )
+    return cv2.GaussianBlur(image, (0, 0), 1.2), existing
+
+
+def _rescue_pipeline() -> RearAuditPipeline:
+    cfg = AppConfig()
+    cfg.rear_audit.min_area_px = 200
+    return RearAuditPipeline(
+        config=cfg,
+        detector=_MockRearDetector(DetectionOutput.empty(700, 700)),  # type: ignore[arg-type]
+        enable_hybrid_fallback=False,
+    )
+
+
+def test_free_space_seeds_find_the_hole_where_a_log_is_missing() -> None:
+    """The middle of a ring of logs is a seed; a full grid, with only small gaps, has none."""
+    _, around_hole = _grid_scene(missing_log=True)
+    seeds = _free_space_seeds(around_hole)
+    assert any(math.hypot(x - 330, y - 330) < 25 for x, y in seeds)
+
+    full = around_hole + [
+        _LogCandidate((330.0, 330.0), 140.0, 0.9, math.pi * 70**2, 0.45, "hough")
+    ]
+    assert not any(math.hypot(x - 330, y - 330) < 25 for x, y in _free_space_seeds(full))
+
+
+def test_rescue_adds_a_faint_log_in_a_hole_and_leaves_accepted_logs_alone() -> None:
+    """A log with a visible outline in the hole is added; the eight accepted logs are untouched."""
+    image, existing = _grid_scene(missing_log=True)
+    rescued = _rescue_pipeline()._rescue_missed_logs(image, list(existing), [])
+
+    assert len(rescued) == len(existing) + 1
+    assert all(a is b for a, b in zip(rescued, existing))  # same objects, same sizes, same places
+    added = rescued[-1]
+    assert added.method == "rescue"
+    assert math.hypot(added.center_xy[0] - 330, added.center_xy[1] - 330) < 12
+    assert added.diameter_px == pytest.approx(140.0, rel=0.15)
+
+
+def _edge_scene() -> tuple[np.ndarray, list[_LogCandidate]]:
+    """Four columns of logs in three rows with the bottom-right one gone and a dim log at the bottom.
+
+    The dim log at (330, 500) has the open floor on its right, so the hole it leaves is open
+    to one side by more than a hole inside the stack is.
+    """
+    image = np.full((700, 900, 3), 28, dtype=np.uint8)
+    radius, existing = 70, []
+    for j, cy in enumerate((160, 330, 500)):
+        for i, cx in enumerate((160, 330, 500, 670)):
+            if (i, j) == (3, 2):
+                continue
+            is_dim = (i, j) == (1, 2)
+            shade = 95 if is_dim else 150
+            cv2.circle(image, (cx, cy), radius, (shade * 0.8, shade * 0.9, shade), -1, cv2.LINE_AA)
+            cv2.circle(image, (cx, cy), 48, (shade * 0.6, shade * 0.7, shade * 0.8), 2, cv2.LINE_AA)
+            if not is_dim:
+                existing.append(
+                    _LogCandidate((float(cx), float(cy)), 2.0 * radius, 0.9, math.pi * radius * radius, 0.45, "hough")
+                )
+    return cv2.GaussianBlur(image, (0, 0), 1.2), existing
+
+
+def test_rescue_finds_a_dim_log_at_the_edge_of_the_stack(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hole open towards the floor is searched from a grid of starts, which finds the log in it."""
+    image, existing = _edge_scene()
+    rescued = _rescue_pipeline()._rescue_missed_logs(image, list(existing), [])
+
+    added = [c for c in rescued if c.method == "rescue"]
+    assert len(added) == 1
+    assert math.hypot(added[0].center_xy[0] - 330, added[0].center_xy[1] - 500) < 12
+    assert added[0].diameter_px == pytest.approx(140.0, rel=0.15)
+
+    # With only the usual few starts the snap does not reach this log, so the grid is what finds it.
+    monkeypatch.setattr("src.rear_audit._RESCUE_EDGE_STARTS", _RESCUE_STARTS)
+    assert _rescue_pipeline()._rescue_missed_logs(image, list(existing), []) == existing
+
+
+def test_rescue_ignores_an_empty_gap_between_logs() -> None:
+    """The same hole with nothing in it is a dark gap: the outline around it belongs to the neighbours."""
+    image, existing = _grid_scene(missing_log=False)
+    assert _rescue_pipeline()._rescue_missed_logs(image, list(existing), []) == existing
+
+
+def test_rescue_needs_a_stack_to_reason_about() -> None:
+    """With fewer than eight accepted logs there is no stack, so nothing is added."""
+    image, existing = _grid_scene(missing_log=True)
+    few = existing[:5]
+    assert _rescue_pipeline()._rescue_missed_logs(image, list(few), []) == few
+
+
+def _off_size(logs: list[_LogCandidate], scale: float = 1.15, shift: float = 12.0) -> list[_LogCandidate]:
+    """The same logs as a circle finder might draw them: a little too big and off to one side."""
+    return [
+        replace(
+            c,
+            center_xy=(c.center_xy[0] + shift, c.center_xy[1] - shift),
+            diameter_px=c.diameter_px * scale,
+            area_px=c.area_px * scale * scale,
+        )
+        for c in logs
+    ]
+
+
+def test_refine_pulls_circles_onto_the_rim_of_each_log() -> None:
+    """Circles 15% too big and 17 px off settle back on the 140 px logs they were drawn around."""
+    image, logs = _grid_scene(missing_log=True)
+    pipeline = _rescue_pipeline()
+    refined = pipeline._refine_circle_sizes(image, _off_size(logs))
+
+    assert pipeline.circles_refined == len(logs)
+    for before, after in zip(logs, refined):
+        assert after.diameter_px == pytest.approx(140.0, rel=0.04)
+        assert math.hypot(after.center_xy[0] - before.center_xy[0], after.center_xy[1] - before.center_xy[1]) < 5.0
+        assert after.area_px == pytest.approx(math.pi * (after.diameter_px / 2) ** 2)
+
+
+def test_refine_keeps_a_circle_where_there_is_no_clear_outline() -> None:
+    """On an even grey photo there is no rim to snap to, so the finder's circles stay as drawn."""
+    _, logs = _grid_scene(missing_log=True)
+    blank = np.full((700, 700, 3), 90, dtype=np.uint8)
+    drawn = _off_size(logs)
+    pipeline = _rescue_pipeline()
+    refined = pipeline._refine_circle_sizes(blank, list(drawn))
+
+    assert pipeline.circles_refined == 0
+    assert all(a is b for a, b in zip(refined, drawn))
+
+
+def test_refine_leaves_model_masks_and_floor_poles_alone() -> None:
+    """Only circles from the shape finders are refined; a model mask or a floor pole keeps its size."""
+    image, logs = _grid_scene(missing_log=True)
+    mixed = [replace(c, method=m) for c, m in zip(_off_size(logs), ["primary", "floor_pole"] + ["hough"] * 6)]
+    pipeline = _rescue_pipeline()
+    refined = pipeline._refine_circle_sizes(image, list(mixed))
+
+    assert refined[0] is mixed[0] and refined[1] is mixed[1]
+    assert pipeline.circles_refined == 6
+    assert all(r is not m for r, m in zip(refined[2:], mixed[2:]))
+
+
+def test_refine_does_not_push_a_circle_into_its_neighbour() -> None:
+    """A snap that would overlap the next log is dropped, so the circles stay a log apart."""
+    image, logs = _grid_scene(missing_log=True)
+    # Two circles drawn on one log: snapping either would land it on top of the other.
+    twin = replace(logs[0], center_xy=(logs[0].center_xy[0] + 6.0, logs[0].center_xy[1]))
+    drawn = [logs[0], twin] + _off_size(logs[1:])
+    pipeline = _rescue_pipeline()
+    refined = pipeline._refine_circle_sizes(image, list(drawn))
+
+    assert refined[0] is drawn[0] and refined[1] is drawn[1]  # both stay as the finder drew them
+    assert all(r is not d for r, d in zip(refined[2:], drawn[2:]))  # the other logs are refined
+
+
+def test_prepare_snap_image_covers_the_stack_with_an_offset() -> None:
+    """The image handed to the snapping is a crop of the stack; the offsets say where it sits."""
+    image, logs = _grid_scene(missing_log=True)
+    smooth, sigma, x_off, y_off = _prepare_snap_image(image, logs, 70.0)
+
+    assert smooth.dtype == np.float32 and sigma >= 1.5
+    assert 0 <= x_off < 160 and 0 <= y_off < 160
+    assert smooth.shape[1] <= image.shape[1] - x_off and smooth.shape[0] <= image.shape[0] - y_off
+
+
+def test_snap_outline_follows_the_edge_from_an_off_centre_start() -> None:
+    """Starting 30% of a radius off, the circle settles on the log's own centre and size."""
+    image = np.full((400, 400, 3), 30, dtype=np.uint8)
+    cv2.circle(image, (200, 200), 80, (110, 130, 170), -1, cv2.LINE_AA)
+    smooth = cv2.GaussianBlur(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), (0, 0), 2.0).astype(np.float32)
+
+    outline = _snap_outline(smooth, 200 + 24, 200 - 24, 72.0, sigma=2.0)
+
+    assert outline is not None
+    assert outline.center_xy == pytest.approx((200.0, 200.0), abs=4.0)
+    assert outline.radius == pytest.approx(80.0, abs=4.0)
+    assert outline.edge_cover > 0.9 and outline.lit_face > 0.9 and outline.fit_rms < 0.05
+
+
+def _three_log_detection(h: int, w: int) -> DetectionOutput:
+    """Three clean circles: two of radius 30 and one of radius 24."""
+    specs = [(100, 120, 30), (200, 120, 30), (300, 120, 24)]
+    masks = np.zeros((len(specs), h, w), dtype=bool)
+    boxes = np.zeros((len(specs), 4), dtype=np.float32)
+    for i, (cx, cy, r) in enumerate(specs):
+        canvas = np.zeros((h, w), dtype=np.uint8)
+        cv2.circle(canvas, (cx, cy), r, 1, -1)
+        masks[i] = canvas.astype(bool)
+        boxes[i] = [cx - r, cy - r, cx + r, cy + r]
+    return DetectionOutput(
+        masks=masks,
+        boxes_xyxy=boxes,
+        confidences=np.full((len(specs),), 0.9, dtype=np.float32),
+        class_ids=np.zeros((len(specs),), dtype=int),
+        class_names=["round log end"] * len(specs),
+        roles=["rear_log_end"] * len(specs),
+    )
+
+
+def test_rear_audit_reports_quarter_girth_volume_from_each_logs_own_diameter(tmp_path: Path) -> None:
+    """With a scale and a length every log gets its own cft and the report carries the total."""
+    h, w = 300, 400
+    img_path = tmp_path / "rear_volume.jpg"
+    assert cv2.imwrite(str(img_path), np.full((h, w, 3), 40, dtype=np.uint8))
+
+    cfg = AppConfig()
+    cfg.rear_audit.pixel_to_cm = 0.5
+    cfg.rear_audit.log_length_m = 3.0
+    pipeline = RearAuditPipeline(
+        config=cfg,
+        detector=_MockRearDetector(_three_log_detection(h, w)),  # type: ignore[arg-type]
+        enable_hybrid_fallback=False,
+    )
+    report = pipeline.audit_image(img_path, output_dir=tmp_path / "out", session_id="vol")
+
+    assert all(log.volume_cft is not None for log in report.logs)
+    expected = [quarter_girth_cft(log.diameter_px * 0.5, 3.0) for log in report.logs]
+    assert [log.volume_cft for log in report.logs] == pytest.approx(expected, abs=0.001)
+    assert report.total_volume_cft == pytest.approx(sum(expected), abs=0.01)
+    # The smaller log is not given the median size.
+    assert min(log.volume_cft for log in report.logs) < max(log.volume_cft for log in report.logs)
+
+    parsed = json.loads(Path(report.report_path).read_text(encoding="utf-8"))
+    assert parsed["total_volume_cft"] == pytest.approx(report.total_volume_cft)
+    assert parsed["metadata"]["volume"]["method"] == "quarter_girth"
+    assert parsed["metadata"]["volume"]["log_length_m"] == 3.0
+
+
+def test_rear_audit_gives_no_volume_without_both_scale_and_length(tmp_path: Path) -> None:
+    """A diameter in cm alone is not a volume: the length of the logs is not in the photo."""
+    h, w = 300, 400
+    img_path = tmp_path / "rear_novol.jpg"
+    assert cv2.imwrite(str(img_path), np.full((h, w, 3), 40, dtype=np.uint8))
+
+    for scale, length in ((0.5, None), (None, 3.0)):
+        cfg = AppConfig()
+        cfg.rear_audit.pixel_to_cm = scale
+        cfg.rear_audit.log_length_m = length
+        pipeline = RearAuditPipeline(
+            config=cfg,
+            detector=_MockRearDetector(_three_log_detection(h, w)),  # type: ignore[arg-type]
+            enable_hybrid_fallback=False,
+        )
+        report = pipeline.audit_image(img_path, output_dir=tmp_path / "out", session_id="novol")
+        assert report.total_volume_cft is None
+        assert all(log.volume_cft is None for log in report.logs)
+        assert report.metadata["volume"] is None
 
 
 def test_rear_audit_hybrid_fallback_detects_circles_when_primary_empty(tmp_path: Path) -> None:
@@ -261,8 +539,8 @@ def test_rear_audit_overlap_wall_suppression_and_custom_mode(tmp_path: Path) -> 
     assert rep.total_count == 0
 
 
-def test_rear_audit_clahe_dark_log_and_floor_pole_detection(tmp_path: Path) -> None:
-    """CLAHE stack pass recovers dark corner logs and floor-pole detector isolates oblique bed poles."""
+def _stack_with_floor_poles_scene() -> tuple[np.ndarray, int, int, list]:
+    """A small stack with a shadowed log and two dark poles lying on the bright truck floor."""
     h, w = 480, 560
     img = np.full((h, w, 3), 25, dtype=np.uint8)
     # Bright truck-bed floor in lower region below 2-row stack (floor_ref ~ 190 -> dark_thr ~ 82)
@@ -284,12 +562,19 @@ def test_rear_audit_clahe_dark_log_and_floor_pole_detection(tmp_path: Path) -> N
     # 2 oblique dark poles on the floor (angle ~45 deg, width ~28px -> 0.37 * med_d)
     cv2.line(img, (120, 290), (200, 390), (38, 42, 46), 28)
     cv2.line(img, (290, 285), (370, 385), (38, 42, 46), 28)
+    return img, h, w, stack_specs
+
+
+def test_rear_audit_clahe_dark_log_and_floor_pole_detection(tmp_path: Path) -> None:
+    """CLAHE stack pass recovers dark corner logs and floor-pole detector isolates oblique bed poles."""
+    img, h, w, stack_specs = _stack_with_floor_poles_scene()
 
     img_path = tmp_path / "clahe_and_poles.jpg"
     assert cv2.imwrite(str(img_path), img)
 
     cfg = AppConfig()
     cfg.rear_audit.min_area_px = 400
+    cfg.rear_audit.count_floor_logs = True  # floor logs are only counted when asked for
     pipeline = RearAuditPipeline(
         config=cfg,
         detector=_MockRearDetector(DetectionOutput.empty(h, w)),  # type: ignore[arg-type]
@@ -322,6 +607,45 @@ def test_rear_audit_clahe_dark_log_and_floor_pole_detection(tmp_path: Path) -> N
 
 
 
+
+
+def test_floor_logs_are_not_counted_unless_asked_for(tmp_path: Path) -> None:
+    """Logs lying on the truck floor are not part of the load: by default they are not found or counted."""
+    img, h, w, _ = _stack_with_floor_poles_scene()
+    img_path = tmp_path / "no_floor.jpg"
+    assert cv2.imwrite(str(img_path), img)
+
+    cfg = AppConfig()
+    cfg.rear_audit.min_area_px = 400
+    cfg.rear_audit.pixel_to_cm = 0.5
+    cfg.rear_audit.log_length_m = 3.0
+    assert cfg.rear_audit.count_floor_logs is False  # the default
+    pipeline = RearAuditPipeline(
+        config=cfg,
+        detector=_MockRearDetector(DetectionOutput.empty(h, w)),  # type: ignore[arg-type]
+        enable_hybrid_fallback=True,
+    )
+    report = pipeline.audit_image(img_path, output_dir=tmp_path / "out", session_id="no_floor")
+
+    assert report.metadata["count_floor_logs"] is False
+    assert report.metadata["floor_poles_count"] == 0 and report.metadata["detection_method"]["floor_pole"] == 0
+    assert all(log.location == "stack" for log in report.logs)
+    assert report.total_count == report.metadata["stack_logs_count"] >= 5
+    # Every log is measured, so none is added to the volume at the median size.
+    assert report.metadata["volume"]["estimated_log_count"] == 0
+    expected = sum(quarter_girth_cft(log.diameter_px * 0.5, 3.0) for log in report.logs)
+    assert report.total_volume_cft == pytest.approx(expected, rel=1e-3)
+
+    cfg.rear_audit.count_floor_logs = True
+    counted = RearAuditPipeline(
+        config=cfg,
+        detector=_MockRearDetector(DetectionOutput.empty(h, w)),  # type: ignore[arg-type]
+        enable_hybrid_fallback=True,
+    ).audit_image(img_path, output_dir=tmp_path / "out", session_id="with_floor")
+    assert counted.metadata["count_floor_logs"] is True
+    assert counted.metadata["floor_poles_count"] == 2
+    assert counted.total_count == report.total_count + 2
+    assert counted.total_volume_cft > report.total_volume_cft  # the floor logs now add volume
 
 
 def test_looks_like_log_stack_flags_uneven_overlapping_circles() -> None:

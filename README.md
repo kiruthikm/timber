@@ -8,10 +8,12 @@ Computer vision prototype and FastAPI service for automated timber truck loading
   - Event-triggered state machine (`IDLE -> LOADING -> CLEAR`) tracking `grapple` entries/exits inside a configured truck-bed ROI (`supervision.PolygonZone`) across local video files and live `rtsp://` / `rtsps://` / `http://` / `https://` streams.
   - Supports three `counting_mode` strategies (`bed_delta`, `grapple_drop`, `hybrid`) to handle both clear bed-top delta counting and sideboard-occluded drops, plus a `cv2.phaseCorrelate` handheld camera-pan guard (`pan_paused_frames`) and oversized-machine/below-ROI filtering.
   - Measures timber length (`m`) and diameter (`cm`) via `cv2.minAreaRect` + optional perspective homography (`src/geometry.py`), and flags batch outliers (`NORMAL`, `SHORT`, `THIN`, `SHORT_AND_THIN`).
-- **Rear-View Stack & Floor-Pole Audit (`src/rear_audit.py`)**
+- **Rear-View Log Stack Audit (`src/rear_audit.py`)**
   - Loads phone photos upright via EXIF orientation (`load_image_bgr`).
-  - Combines primary `TimberDetector.segment_rear_logs` detections with a localized truck-bed HoughCircles + CLAHE dark-log recovery + circular contour fallback, wall/overlap outlier suppression, and oblique truck-floor pole detection (`floor_poles_count`).
-  - Floor logs are included in the total but are not sized or flagged; `confidence` is reported only for model detections.
+  - Combines primary `TimberDetector.segment_rear_logs` detections with a localized truck-bed HoughCircles + CLAHE dark-log recovery + circular contour fallback, and wall/overlap outlier suppression. Oblique poles lying on the truck floor in front of the stack are detected only when `rear_audit.count_floor_logs` is turned on (`floor_poles_count`).
+  - A **size refinement** pass then re-measures every Hough/contour circle. The finders work on a photo shrunk to 1024 px and can lock onto a neighbour's rim or a ring inside the log, so the same log measured on three near-identical photos came out up to 25% apart (typically 8-11% robust spread). Each circle is snapped onto the strongest, round outline around it in the full-size photo (contrast-evened, so dark logs show a rim) and the snapped circle replaces the finder's only when the outline is clear (edge on at least half of it, within 8% of a circle), is within 0.75-1.3x the finder's radius, moves the centre by at most a quarter of a diameter, and does not run into a neighbour; otherwise the finder's circle stays. Model masks and floor poles are not touched. On the three sample photos the spread of one log's diameter across photos fell from 8-11% to under 1%. The diameter is the strongest edge, which for a log with a dark bark rim is the wood face just inside it, so it can sit a few percent under an over-bark tape reading; the volume correction factor from the tape-measure study absorbs a steady offset like that. `metadata.circles_refined` says how many circles changed.
+  - A last **rescue pass** looks for logs the circle finders miss because their outline is faint: it only searches free-space holes inside the stack and circles the finders rejected, snaps a candidate outline to the edge from several starting points, and adds it only when the outline is clear all the way round, the right size, and enclosed by neighbours (so a log lying on the truck floor is not added). It only adds logs - it never moves or removes a confirmed one - and they are reported as `detection_method.rescue` (`R=` in the photo banner). A hole open towards the floor (a log half-hidden behind the floor logs) is searched from a grid of starting points instead of five, because the log's rim only attracts a snap that starts within about a quarter of a radius of its centre; the outline found must still be enclosed by neighbours and clear enough (evidence at least 0.55, edge on at least 45% of it, lit face at least 45%), which on the three sample photos separates the logs (0.56-0.86) from the non-log leftovers (0.38 or less; one outline along the side of the long bark log scored 0.55 and fails the lit-face check).
+  - **Logs lying on the truck floor are not counted** (`rear_audit.count_floor_logs: false`, the default): they are not part of the load, so they are not marked, not in the total and not in the cft, and the page hides the floor controls. With the setting on they are counted again, are not sized or flagged, and take the stack median in the cft. `confidence` is reported only for model detections.
   - Flags thin stack cross-sections relative to the stack median (`thin_diameter_ratio`) and exposes stack-only mask/polygon exports (`extract_log_masks`, `export_yolo_seg_labels`) for dataset prelabeling.
 - **Yard Log Tag & Painted-ID Reader (`src/tag_reader.py`)**
   - Detects bright yellow circular `SUN` tags (`HSV` thresholding + contour/circularity filtering + local `cv2.HoughCircles` refinement), segments parent log end-face bounding boxes, extracts nearby white painted-ID crops, and reads the tag number with `rapidocr` at any rotation. A number is reported only when several rotations agree; otherwise it is left blank. The `SUN` prefix is configurable (`tag_prefix`). Painted IDs are returned as crops only (`rapidocr_onnxruntime` or `pytesseract` are still used if `rapidocr` is absent).
@@ -43,29 +45,59 @@ timber/
 │   ├── run_prototype.py           # Run rear audit + video loading CLI prototype
 │   ├── run_tag_reader.py          # Run yard yellow SUN tag & painted-ID cropper
 │   ├── set_roi.py                 # Click the truck-bay zone on a camera frame, print config lines
+│   ├── split_video_dataset.py     # Split the video-counter dataset by recording group; audit where the existing split leaks
+│   ├── score_video_counts.py      # Score the bay camera's lift and log counts against a hand-counted truth sheet
+│   ├── calibrate_volume.py        # Fit cft to tape-measured loads; print the correction factor and error range
+│   ├── eval_rear_corrections.py   # Score the rear audit against the hand-checked corrections
+│   ├── make_reference_board.py    # Print ArUco reference markers of an exact size
+│   ├── pilot_intake.py            # Send one pilot truck's videos, photos and hand counts into the system; print the pilot checks
+│   ├── study_report.py            # Score camera counts, photo counts and cft against a hand-tallied, tape-measured study
 │   └── run_eval.py                # Full-corpus rear, video, and confidence-sweep evaluator
 ├── src/
 │   ├── __init__.py
 │   ├── api.py                     # FastAPI service + /outputs static mount
 │   ├── detector.py                # TimberDetector (zero-shot YOLO-World+SAM & custom YOLOv11-seg)
 │   ├── geometry.py                # minAreaRect sizing, homography calibration, vectorized mask IoU
-│   ├── rear_audit.py              # RearAuditPipeline (stack circles, CLAHE recovery, floor poles)
+│   ├── loads.py                   # Truck loads: sets counted by bay camera and phone photo, compared per set
+│   ├── load_matching.py           # Matches each set's photo with the previous photo and stores the result on the load
+│   ├── photo_quality.py           # Retake checks for a rear photo: blur, too dark, stack cut off, board missing or tilted
+│   ├── rear_audit.py              # RearAuditPipeline (stack circles, CLAHE recovery, missed-log rescue, optional floor poles)
+│   ├── photo_match.py             # Lines up two photos of a stack and pairs their logs: which are new, which are lost
 │   ├── schemas.py                 # Pydantic v2 configs & report models + load_settings
 │   ├── tag_reader.py              # TagReaderPipeline (yellow circular tags + painted-ID crops)
-│   └── video_pipeline.py          # VideoLoadingPipeline (state machine, pan guard, delta/grapple drop)
+│   ├── video_pipeline.py          # VideoLoadingPipeline (state machine, pan guard, delta/grapple drop)
+│   ├── reference_board.py         # Scale from printed ArUco markers placed against the log ends
+│   └── volume.py                  # Quarter-girth cft, correction factor and error range
+├── docs/
+│   ├── pilot_protocol.md          # The 5-10 truck pilot to run before the study
+│   ├── tape_measure_study.md      # How to run the 30-load tape-measure study
+│   └── video_counter_validation.md # Hand-count the sample clips, split by recording group, score the video counter
 ├── tests/
 │   ├── conftest.py
 │   ├── test_api.py
+│   ├── test_calibrate_volume.py
 │   ├── test_dataset_and_train.py
 │   ├── test_detector.py
 │   ├── test_docker_consistency.py
 │   ├── test_eval.py
+│   ├── test_eval_rear_corrections.py
 │   ├── test_geometry.py
+│   ├── test_load_matching.py
+│   ├── test_loads.py
+│   ├── test_make_reference_board.py
+│   ├── test_photo_match.py
+│   ├── test_photo_quality.py
+│   ├── test_pilot_intake.py
 │   ├── test_rear_audit.py
+│   ├── test_reference_board.py
 │   ├── test_schemas.py
+│   ├── test_score_video_counts.py
 │   ├── test_set_roi.py
+│   ├── test_split_video_dataset.py
+│   ├── test_study_report.py
 │   ├── test_tag_reader.py
-│   └── test_video_pipeline.py
+│   ├── test_video_pipeline.py
+│   └── test_volume.py
 ├── .dockerignore
 ├── .gitattributes
 ├── .gitignore
@@ -126,7 +158,20 @@ Open `http://127.0.0.1:8000/` to upload a rear stack photo, a yard tag photo, or
 - One video or live analysis runs at a time. A live view analyzes the newest frame (up to `video.target_fps`) and does not reconnect if the camera drops.
 - Counts are drafts. Rear results say when every mark came from circle-finding and none from the model.
 - Correct a rear result on the photo: click a mark to remove it, click or drag to add one, then **Save checked count**. The record goes to `data/outputs/corrections/<session>.json`.
-- When every kept log has an outline, a YOLO-seg image and label (class `2: rear_log_end`) are also saved under `data/outputs/corrections/images/` and `labels/`. Floor logs start as dots with no outline: remove each and drag a circle over its end. `prepare_dataset.py` does not read these yet.
+- When every kept log has an outline, a YOLO-seg image and label (class `2: rear_log_end`) are also saved under `data/outputs/corrections/images/` and `labels/`. If floor logs are being counted (`count_floor_logs: true`), they start as dots with no outline: remove each and drag a circle over its end. `prepare_dataset.py` does not read these yet.
+- **Volume (cft)**: each log's volume is the quarter-girth (Hoppus) rule, `(pi * diameter / 4)^2 * length`, so a 20 cm log of 3 m is 2.61 cft. This is 78.5% of the full-cylinder volume, so do not mix the two rules. A rear photo shows only the log ends, so the length is entered once for the whole load, and the scale (cm per pixel) comes from one of four places, most accurate first:
+  1. **Reference board in the photo**: print an ArUco marker of a known size (`python scripts/make_reference_board.py --marker-cm 20 --ids 0 1 2`), hold it flat against the log ends (level with them, not in front of or behind them, and not over a log), measure its black square with a ruler, and set `rear_audit.reference_marker_cm` to that figure. The audit finds the marker and takes the scale from it, outlines it on the annotated image, and the page selects it by default. With several markers it warns when they disagree by more than 8% (a tilted board), and with three or more it ignores one that is far off the others. A marker only gives the right scale for logs at the same depth: logs that stick out look bigger than they are. If the board is configured but not seen, the report says so and falls back to the camera setup.
+  2. **Camera setup**: for a fixed camera, set `rear_audit.pixel_to_cm` (and `rear_audit.log_length_m`) in `config/settings.yaml`; every report then carries `volume_cft` per log, `total_volume_cft` and `metadata.volume`, and the annotated image shows the total.
+  3. **Line drawn on the photo**: on the page choose *Adding: measuring line*, drag along an object of known length that lies level with the log ends (a measuring stick or the truck bed), and enter its real length in cm.
+  4. **Typical log diameter**: enter the tape-measured diameter of the load's median log. This is only as good as those measurements.
+
+  Every log is worked out from its own diameter, and the vehicle total is the sum. The page lists each log's diameter (cm) and cft in a table with the vehicle total, and shows the same on hover; the annotated image labels each log `#12 25.0cm / 5.17cft`. The page recomputes everything as logs are added or removed, and **Save checked count** stores the total plus each log's `diameter_cm` and `volume_cft` in the record. Logs with an outline use their own diameter; logs with none (floor logs, only when they are being counted) are counted at the stack median and reported separately as estimated. Volume grows with the square of the diameter, so a 5% diameter error is about a 10% volume error, and each missed log removes its whole volume. The photo shows one end of each log only, so taper is not measured.
+- **Calibrating the volume against tape-measured loads**: the quarter-girth figure from a photo differs from a tape tally by taper, bark and oval ends. Measure a number of loads by hand (10 or more is a usable minimum), list them in a CSV (`python scripts/calibrate_volume.py --template`), and run `python scripts/calibrate_volume.py tallies.csv`. Each row names a photo (the audit is run on it) or a saved count from the page (its checked logs are used, which is closer to what will be invoiced) and the tape-measured cft. The script prints each load's error, the best single factor, and how far off the corrected volumes are when each load is left out of the fit, then prints two lines for `config/settings.yaml`: `volume_correction_factor` (applied to every log's volume and the total) and `volume_error_pct` (the page then shows the total as a range, for example "likely between 1180.0 and 1320.0 cft (±6%)"). Until these are set the page says there is no error range yet. A factor fitted on a few loads is only a rough guide, and the range is only as good as the loads it was measured on.
+- **Photo checks (retake while the truck is still there)**: every rear photo is checked for blur, a stack that is too dark, a stack running off the edge of the photo, and (when `rear_audit.reference_marker_cm` is set) a reference board that is missing or turned away from the camera. Glare, a low-resolution photo and very small logs are listed as notes. The result is in the report (`metadata.photo_checks`), is stored with each set's photo, and shows on the page as a red *Retake this photo* panel with the reasons (amber for notes only, green when nothing was found); on the Truck loads tab the set's *Retake* button is highlighted and the reasons are listed under the photo. The limits in `src/photo_quality.py` were set from the three sample photos and blurred, darkened and brightened copies of them, so treat them as a starting point and check them against the pilot photos. On a phone each set is shown as a card and the tables scroll sideways instead of overflowing.
+- **Pilot before the study**: `docs/pilot_protocol.md` describes a pilot of 5 to 10 trucks that answers six practical questions before the 30-load study (does the bay-camera count work on the real fixed camera, what a set is, whether the reference board is visible in each photo, whether the photos of one truck can be matched, how the photo count goes wrong, whether hand counting is workable). For each truck, put the videos and photos in `data/pilot/<plate>_<date>/` with a `sheet.csv` of the hand counts (`python scripts/pilot_intake.py --template` prints the layout), then `python scripts/pilot_intake.py data/pilot/<truck>` (the server must be running) creates the truck on the **Truck loads** tab, counts every set's video and photo, prints the hand, camera and photo counts side by side with the pilot checks (board found in x of y photos, photos matched in x of y pairs, camera against hand), and writes `pilot_truth.csv` for `scripts/study_report.py`. The photo counts are drafts until a person saves the checked count on the page. The script has only been run against the test app with made-up files; there has been no real pilot yet.
+- **Tape-measure study**: `docs/tape_measure_study.md` explains how to run a study of about 30 loads, hand-tallying each set while loading and tape-measuring the finished load. `python scripts/study_report.py --truth study_truth.csv` (`--template` prints the file layout) reads those tallies, the saved loads and the saved photo results and prints: the bay camera's count of each set against the hand tally; each photo's total as the audit drew it (draft) and after a person checked it; the new-log count of each set as the page shows it; whether the camera/photo cross-check caught the errors (counts that agreed but were both wrong are listed separately, because the check cannot see them); and the cft against the tape volume with the `volume_correction_factor` and `volume_error_pct` to paste into the config. A load whose photo count differs from its hand tally is shown but kept out of the correction fit, so the factor does not absorb missing logs. Optional tape-measured log diameters (`--diameters`) separate a wrong scale from taper and bark. The script has only been run on made-up data so far; no real study has been done.
+
+- **Truck loads, set by set**: a truck is loaded in rounds, called sets. The fixed bay camera counts the logs loaded in each set, and after each set a phone photo of the rear of the stack gives the count and the diameters. Open the **Truck loads** tab, enter the truck plate, and add a set for each round. For each set type the bay camera's count (or choose the load and set under *Count into* on the **Loading video** and **Live camera** tabs, and the final count is filled in when the analysis ends), and upload the phone photo; the draft photo count is attached to the set, and **Save checked count** confirms it. The page compares the two counts set by set and marks each set *agree*, *check* (the counts differ by more than `loads.count_tolerance_logs` or `loads.count_tolerance_pct`, whichever is larger), *waiting for photo*, *no camera count* or *check photo* (a cumulative photo shows fewer logs than the one before). The load is *all sets agree* only when every set agrees and every photo count has been checked by a person. By default each photo shows the whole stack so far, so a set's new logs are the photo's count minus the previous photo's (choose *only the logs of its own set* when each photo shows just that set); a set with no photo of its own is compared with the next photo together with the sets since the last one. **Matching logs between photos**: subtracting counts cannot tell a missed old log from a new one, so each photo's logs are also matched, one by one, with the photo before it (`src/photo_match.py`, run by `src/load_matching.py` whenever a photo is attached or its count is checked, and only for pairs whose logs changed). The second photo is first lined up with the first (the printed reference board if both photos show it, else SIFT keypoints on the log faces, else the arrangement of the log centres alone), then each log is paired with the nearest log of the other photo of a similar size, one to one. Logs of the later photo with no partner are the set's **new** logs; logs of the earlier photo with no partner are **not found again** (missed in the later photo, wrongly counted in the earlier one, or taken off). The match is trusted only when at least 60% of the earlier photo's logs are found again and they sit within 20% of a diameter once lined up; the page then shows the matched count of new logs (and what subtracting would have said), a *see which logs are new* picture (new logs green, logs seen before grey, missing ones red), and flags the set as *check photo* when more earlier logs are missing than the tolerance allows. When the match is not trusted, or there is no earlier photo to match against, the counts are subtracted as before and the set says so. Set `loads.match_photos: false` to always subtract. It has been checked on the three sample photos (which are almost the same view, so it is an easy case) and on simulated moves of the camera, not yet on real photos taken set by set from different positions. The cft is the last photo's total for whole-stack photos. Loads are saved as `data/outputs/loads/<load>.json`; the same actions are available on the API (below).
 
 ### 2. Docker (CPU)
 
@@ -243,6 +288,8 @@ A load is counted when the grapple leaves the truck-bed ROI, or at the end of th
 
 This is a small dataset from one site and one day, so expect to add footage and retrain. Test the trained model on clips it has not seen before relying on its counts.
 
+**Measuring it honestly**: the validation frames of this dataset are not independent of the training frames (clips filmed within two minutes of each other show the same scene, and each validation frame has such a neighbour in training; `python scripts/split_video_dataset.py --audit` lists them), and `models/best.pt` was trained on frames of five of the six clips, so neither the mAP nor a count on these clips says how well it counts a scene it has not seen. `docs/video_counter_validation.md` is the way to get a real number: hand-count the lifts of each clip into `data/video_truth.csv` (`python scripts/score_video_counts.py --template data/video_truth.csv` writes the empty sheet), build folds that each hold out a whole recording group (`python scripts/split_video_dataset.py`), train each fold with its own `--output`, score it on its held-out clips (`python scripts/score_video_counts.py --weights ... --clips ... --label fold_1`) and pool the folds (`--combine fold_1 fold_2 fold_3`). The score splits the error into wrong log counts inside real lifts, lifts that were not there, and lifts the camera missed. The scripts are tested on made-up data only; no hand counts or fold models exist yet.
+
 ### Yard Log Tag & Painted-ID Reader
 
 Detect yellow circular `SUN` tags, parent log end-face regions, and painted white-ID crops:
@@ -263,6 +310,16 @@ python scripts/run_eval.py --output-dir data/outputs/eval
 
 Flags: `--config`, `--roi-profile`, `--videos`, `--rear-images`, `--sweep-images`, `--sweep-confs` (default `0.20 0.10 0.05`), `--dataset-manifest`, `--max-seconds`, `--skip-videos`, `--skip-rear`, `--skip-sweep`.
 
+### Scoring the Rear Audit Against Hand-Checked Counts
+
+Every count saved from the demo page is stored in `data/outputs/corrections/`. This script re-runs the audit on the original photo of each record and reports how many of the logs you confirmed it now finds, how many of the logs you had to add by hand it now finds, and how many marks it makes that you did not confirm:
+
+```bash
+python scripts/eval_rear_corrections.py
+```
+
+Flags: `--config`, `--corrections-dir`, `--session` (score one record), `--with-model` (also run the detector model; off by default because the model finds nothing on these photos). The numbers are only as independent as the records: the pass was tuned on the same three photos, so treat them as a regression check, not as an accuracy estimate for new loads.
+
 ## FastAPI Endpoints
 
 Static artifacts (annotated snapshots, annotated videos, JSON reports) are mounted at `/outputs` from `config.paths.outputs_dir`.
@@ -270,11 +327,16 @@ Static artifacts (annotated snapshots, annotated videos, JSON reports) are mount
 | Method | Path | Input | Description |
 | --- | --- | --- | --- |
 | `GET` | `/health` | — | Returns `{"status": "ok", "device", "fp16", "mode"}` from the lazy `TimberDetector` singleton |
-| `POST` | `/analyze/video` | Multipart `file` (+ optional query `session_id`) | Runs `VideoLoadingPipeline` and returns `TruckSessionReport` fields with `/outputs/...` URLs + `output_urls` |
-| `POST` | `/analyze/rear-image` | Multipart `file` (+ optional query `session_id`, `force`) | Runs `RearAuditPipeline` and returns `RearAuditReport` fields with `/outputs/...` URLs + `output_urls` |
+| `POST` | `/analyze/video` | Multipart `file` (+ optional query `session_id`, `load_id` + `set_index`) | Runs `VideoLoadingPipeline` and returns `TruckSessionReport` fields with `/outputs/...` URLs + `output_urls`; with `load_id` and `set_index` the count becomes that set's bay-camera count |
+| `POST` | `/analyze/rear-image` | Multipart `file` (+ optional query `session_id`, `force`) | Runs `RearAuditPipeline` and returns `RearAuditReport` fields with `/outputs/...` URLs + `output_urls`; with query `load_id` and `set_index` the draft count is also attached to that set (not for a photo that is not a log stack) |
+| `POST` | `/loads` | JSON `{"plate", "photo_scope" ("cumulative" or "set_only"), "notes"}` | Starts a truck load; returns it with its comparison report |
+| `GET` | `/loads`, `/loads/{load_id}` | — | The loads (newest first) with their status, or one load with every set compared |
+| `POST` | `/loads/{load_id}/sets` | — | Adds the next set |
+| `PUT` | `/loads/{load_id}/sets/{n}/video` | JSON `{"count"}` or `{"session_id"}` of a finished video analysis | Sets the bay camera's count for a set |
+| `PUT` | `/loads/{load_id}/sets/{n}/photo` | JSON `{"session_id"}` of a rear photo | Uses a rear photo (its checked count if one was saved) as the photo of a set |
 | `POST` | `/analyze/stream` | JSON `{"rtsp_url", "max_seconds", "roi_profile", "session_id"}` | Validates `rtsp://`/`rtsps://`/`http://`/`https://`, runs `VideoLoadingPipeline`, and returns `/outputs/...` URLs + `output_urls` |
 | `GET` | `/` | — | Demo page |
-| `POST` | `/corrections/rear` | JSON `{"session_id", "marks", "removed_log_ids"}` | Saves a hand-checked rear count and, when complete, training labels |
+| `POST` | `/corrections/rear` | JSON `{"session_id", "marks", "removed_log_ids"}` plus optional `cm_per_px`, `log_length_m`, `scale_source` | Saves a hand-checked rear count (with its quarter-girth `volume`, corrected by `volume_correction_factor`, when the scale and length are given) and, when complete, training labels |
 | `POST` | `/analyze/tags` | Multipart `file` | Runs `TagReaderPipeline` and returns tags with `/outputs/...` crop URLs |
 | `POST` | `/live/stream` | JSON as `/analyze/stream` (`max_seconds` optional) | Starts a background live analysis; `409` if one is running |
 | `POST` | `/live/video` | Multipart `file` (+ optional query `roi_profile`) | Starts a background analysis of an uploaded clip |
@@ -295,6 +357,8 @@ All runtime parameters live in [`config/settings.yaml`](config/settings.yaml) an
 
 - **`model.mode`**: `"zero_shot"` (`yolov8s-worldv2.pt` + `mobile_sam.pt`) or `"custom"` (`models/best.pt`). It applies to photos, and to videos unless `video.detector_mode` names another model.
 - **`video.detector_mode`**: `"custom"` (the shipped setting), `"zero_shot"`, or `null` (follow `model.mode`).
+- **`loads.count_tolerance_logs` / `loads.count_tolerance_pct`**: how far the bay-camera and phone-photo counts of a set may differ before the set is flagged (the larger of the two; default 1 log or 5%).
+- **`loads.match_photos`**: match each photo's logs with the previous photo's to find the new logs of a set (default `true`); `false` always subtracts the counts.
 - **`video.counting_mode`**: `"hybrid"` (default; runs `"bed_delta"` first and falls back to `"grapple_drop"` if bed logs are occluded), `"bed_delta"`, or `"grapple_drop"`.
 - **`video.roi_polygon_norm`**: the fixed-camera truck-bay zone; mark it with `scripts/set_roi.py`.
 - **`video.roi_profiles` & `video.active_roi_profile`**: Built-in normalized ROI presets for `landscape_side`, `portrait_side`, and `overhead`, plus fallback `roi_polygon_norm` / explicit pixel `roi_polygon`.
@@ -304,11 +368,12 @@ All runtime parameters live in [`config/settings.yaml`](config/settings.yaml) an
 
 Observed results on the current local CPU (`torch` CPU, `mode=zero_shot`, `conf_threshold=0.20`) evaluation (`data/outputs/eval/reports/eval_summary.md`) and test suite:
 
-- **Automated Tests**: `55` tests passing across `tests/` (`pytest -v`).
-- **Rear-View Stack + Floor-Pole Audit** (`RearAuditPipeline` with CLAHE dark-log recovery & oblique floor-pole pass):
-  - `20261212_133119.jpg`: `51` total (`46` stack, `5` floor marks), `239.70 px` stack median, `0` thin
-  - `20261212_133120.jpg`: `51` total (`47` stack, `4` floor marks), `236.83 px` stack median, `2` thin
-  - `20261212_133121.jpg`: `51` total (`46` stack, `5` floor marks), `247.19 px` stack median, `5` thin
+- **Automated Tests**: `281` tests passing across `tests/` (`pytest -v`).
+- **Rear-View Log Stack Audit** (`RearAuditPipeline` with CLAHE dark-log recovery and missed-log rescue; logs on the truck floor are not counted):
+  - `20261212_133119.jpg`: `47` logs, `235.88 px` median, `1` thin
+  - `20261212_133120.jpg`: `48` logs, `239.21 px` median, `2` thin
+  - `20261212_133121.jpg`: `48` logs, `246.71 px` median, `5` thin
+  - Against the 8 hand-checked records for these photos (`scripts/eval_rear_corrections.py`, stack logs only): `383` of `383` confirmed logs found, all `10` hand-added logs found (the rescue pass recovers the faint ones, including the dark log half-hidden behind the floor logs that was added by hand in three saves), and `1` circle the check did not confirm (that same dark log, in the one save of the photo where it was not marked by hand). Before the rescue pass the three photos gave `46`/`47`/`46` stack logs and none of the four faint ones were found.
 - **Yard Tag Reader** (`scripts/run_tag_reader.py` on `20261212_133406.jpg`): `10` of `10` yellow circular tags detected and all `10` numbers read correctly; `9` painted-ID crops.
 - **Video Loading Evaluation** (`1,188` sampled frames across all `6` raw `.mp4` clips, `counting_mode=hybrid`):
   - Grapple ROI tracking and state transitions (`1`–`9` `CLEAR` events per clip) with handheld pan guarding (`1`–`26` `pan_paused_frames` on moving handheld clips; `0` on steady `20261212_132318.mp4`).

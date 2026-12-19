@@ -60,3 +60,6 @@ data/outputs/reports/*
 # OS / editor artifacts
 .DS_Store
 Thumbs.db
+
+# Pilot footage and photos
+data/pilot/

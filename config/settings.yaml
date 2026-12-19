@@ -89,7 +89,26 @@ rear_audit:
   min_area_px: 400
   max_area_ratio: 0.15
   thin_diameter_ratio: 0.75
-  pixel_to_cm: null
+  pixel_to_cm: null      # centimetres per pixel; only for a fixed camera that has been calibrated
+  log_length_m: 3.8      # every log is cut to this length; with pixel_to_cm it gives the cft
+  count_floor_logs: false  # logs lying on the truck floor in front of the stack are not counted
+  # Scale from a printed ArUco marker held flat against the log ends (scripts/make_reference_board.py).
+  # Set this to the measured side of its black square; a marker found in the photo overrides pixel_to_cm.
+  reference_marker_cm: null
+  reference_marker_dictionary: DICT_4X4_50
+  reference_marker_ids: null   # e.g. [0, 1, 2, 3] to accept only those markers
+  # Fit to tape-measured loads by scripts/calibrate_volume.py; 1.0 and null mean not calibrated yet.
+  volume_correction_factor: 1.0
+  volume_error_pct: null       # typical error of a total, shown as a range on the page
+
+loads:
+  # A set (one round of loading) is flagged when the bay-camera count and the phone-photo count
+  # differ by more than the larger of these two.
+  count_tolerance_logs: 1
+  count_tolerance_pct: 5.0
+  # Match each photo's logs with the previous photo's, one by one, to find which logs are new in a
+  # set (cumulative loads). If the match is not trustworthy the counts are subtracted instead.
+  match_photos: true
 
 paths:
   raw_dir: data/raw
