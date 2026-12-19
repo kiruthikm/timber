@@ -168,6 +168,14 @@ class RearAuditConfig(BaseModel):
     volume_error_pct: Optional[float] = Field(default=None, ge=0.0, le=100.0)
 
 
+class LoadsConfig(BaseModel):
+    """How closely the bay-camera count and the phone-photo count of a set must agree."""
+
+    # A set is flagged when the two counts differ by more than the larger of these two.
+    count_tolerance_logs: int = Field(default=1, ge=0)
+    count_tolerance_pct: float = Field(default=5.0, ge=0.0, le=100.0)
+
+
 class PathsConfig(BaseModel):
     """Workspace input and output directory paths."""
 
@@ -186,6 +194,7 @@ class AppConfig(BaseModel):
     video: VideoConfig = Field(default_factory=VideoConfig)
     geometry: GeometryConfig = Field(default_factory=GeometryConfig)
     rear_audit: RearAuditConfig = Field(default_factory=RearAuditConfig)
+    loads: LoadsConfig = Field(default_factory=LoadsConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
 
     def video_mode(self) -> str:

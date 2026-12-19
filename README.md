@@ -53,6 +53,7 @@ timber/
 │   ├── api.py                     # FastAPI service + /outputs static mount
 │   ├── detector.py                # TimberDetector (zero-shot YOLO-World+SAM & custom YOLOv11-seg)
 │   ├── geometry.py                # minAreaRect sizing, homography calibration, vectorized mask IoU
+│   ├── loads.py                   # Truck loads: sets counted by bay camera and phone photo, compared per set
 │   ├── rear_audit.py              # RearAuditPipeline (stack circles, CLAHE recovery, missed-log rescue, optional floor poles)
 │   ├── schemas.py                 # Pydantic v2 configs & report models + load_settings
 │   ├── tag_reader.py              # TagReaderPipeline (yellow circular tags + painted-ID crops)
@@ -69,6 +70,7 @@ timber/
 │   ├── test_eval.py
 │   ├── test_eval_rear_corrections.py
 │   ├── test_geometry.py
+│   ├── test_loads.py
 │   ├── test_make_reference_board.py
 │   ├── test_rear_audit.py
 │   ├── test_reference_board.py
@@ -146,6 +148,8 @@ Open `http://127.0.0.1:8000/` to upload a rear stack photo, a yard tag photo, or
 
   Every log is worked out from its own diameter, and the vehicle total is the sum. The page lists each log's diameter (cm) and cft in a table with the vehicle total, and shows the same on hover; the annotated image labels each log `#12 25.0cm / 5.17cft`. The page recomputes everything as logs are added or removed, and **Save checked count** stores the total plus each log's `diameter_cm` and `volume_cft` in the record. Logs with an outline use their own diameter; logs with none (floor logs, only when they are being counted) are counted at the stack median and reported separately as estimated. Volume grows with the square of the diameter, so a 5% diameter error is about a 10% volume error, and each missed log removes its whole volume. The photo shows one end of each log only, so taper is not measured.
 - **Calibrating the volume against tape-measured loads**: the quarter-girth figure from a photo differs from a tape tally by taper, bark and oval ends. Measure a number of loads by hand (10 or more is a usable minimum), list them in a CSV (`python scripts/calibrate_volume.py --template`), and run `python scripts/calibrate_volume.py tallies.csv`. Each row names a photo (the audit is run on it) or a saved count from the page (its checked logs are used, which is closer to what will be invoiced) and the tape-measured cft. The script prints each load's error, the best single factor, and how far off the corrected volumes are when each load is left out of the fit, then prints two lines for `config/settings.yaml`: `volume_correction_factor` (applied to every log's volume and the total) and `volume_error_pct` (the page then shows the total as a range, for example "likely between 1180.0 and 1320.0 cft (±6%)"). Until these are set the page says there is no error range yet. A factor fitted on a few loads is only a rough guide, and the range is only as good as the loads it was measured on.
+
+- **Truck loads, set by set**: a truck is loaded in rounds, called sets. The fixed bay camera counts the logs loaded in each set, and after each set a phone photo of the rear of the stack gives the count and the diameters. Open the **Truck loads** tab, enter the truck plate, and add a set for each round. For each set type the bay camera's count (or choose the load and set under *Count into* on the **Loading video** and **Live camera** tabs, and the final count is filled in when the analysis ends), and upload the phone photo; the draft photo count is attached to the set, and **Save checked count** confirms it. The page compares the two counts set by set and marks each set *agree*, *check* (the counts differ by more than `loads.count_tolerance_logs` or `loads.count_tolerance_pct`, whichever is larger), *waiting for photo*, *no camera count* or *check photo* (a cumulative photo shows fewer logs than the one before). The load is *all sets agree* only when every set agrees and every photo count has been checked by a person. By default each photo shows the whole stack so far, so a set's new logs are the photo's count minus the previous photo's (choose *only the logs of its own set* when each photo shows just that set); a set with no photo of its own is compared with the next photo together with the sets since the last one. **This is a subtraction of counts: it does not check which logs are new**, so a photo that misses one old log and finds one new log looks the same as a correct one. The cft is the last photo's total for whole-stack photos. Loads are saved as `data/outputs/loads/<load>.json`; the same actions are available on the API (below).
 
 ### 2. Docker (CPU)
 
@@ -299,8 +303,13 @@ Static artifacts (annotated snapshots, annotated videos, JSON reports) are mount
 | Method | Path | Input | Description |
 | --- | --- | --- | --- |
 | `GET` | `/health` | — | Returns `{"status": "ok", "device", "fp16", "mode"}` from the lazy `TimberDetector` singleton |
-| `POST` | `/analyze/video` | Multipart `file` (+ optional query `session_id`) | Runs `VideoLoadingPipeline` and returns `TruckSessionReport` fields with `/outputs/...` URLs + `output_urls` |
-| `POST` | `/analyze/rear-image` | Multipart `file` (+ optional query `session_id`, `force`) | Runs `RearAuditPipeline` and returns `RearAuditReport` fields with `/outputs/...` URLs + `output_urls` |
+| `POST` | `/analyze/video` | Multipart `file` (+ optional query `session_id`, `load_id` + `set_index`) | Runs `VideoLoadingPipeline` and returns `TruckSessionReport` fields with `/outputs/...` URLs + `output_urls`; with `load_id` and `set_index` the count becomes that set's bay-camera count |
+| `POST` | `/analyze/rear-image` | Multipart `file` (+ optional query `session_id`, `force`) | Runs `RearAuditPipeline` and returns `RearAuditReport` fields with `/outputs/...` URLs + `output_urls`; with query `load_id` and `set_index` the draft count is also attached to that set (not for a photo that is not a log stack) |
+| `POST` | `/loads` | JSON `{"plate", "photo_scope" ("cumulative" or "set_only"), "notes"}` | Starts a truck load; returns it with its comparison report |
+| `GET` | `/loads`, `/loads/{load_id}` | — | The loads (newest first) with their status, or one load with every set compared |
+| `POST` | `/loads/{load_id}/sets` | — | Adds the next set |
+| `PUT` | `/loads/{load_id}/sets/{n}/video` | JSON `{"count"}` or `{"session_id"}` of a finished video analysis | Sets the bay camera's count for a set |
+| `PUT` | `/loads/{load_id}/sets/{n}/photo` | JSON `{"session_id"}` of a rear photo | Uses a rear photo (its checked count if one was saved) as the photo of a set |
 | `POST` | `/analyze/stream` | JSON `{"rtsp_url", "max_seconds", "roi_profile", "session_id"}` | Validates `rtsp://`/`rtsps://`/`http://`/`https://`, runs `VideoLoadingPipeline`, and returns `/outputs/...` URLs + `output_urls` |
 | `GET` | `/` | — | Demo page |
 | `POST` | `/corrections/rear` | JSON `{"session_id", "marks", "removed_log_ids"}` plus optional `cm_per_px`, `log_length_m`, `scale_source` | Saves a hand-checked rear count (with its quarter-girth `volume`, corrected by `volume_correction_factor`, when the scale and length are given) and, when complete, training labels |
@@ -324,6 +333,7 @@ All runtime parameters live in [`config/settings.yaml`](config/settings.yaml) an
 
 - **`model.mode`**: `"zero_shot"` (`yolov8s-worldv2.pt` + `mobile_sam.pt`) or `"custom"` (`models/best.pt`). It applies to photos, and to videos unless `video.detector_mode` names another model.
 - **`video.detector_mode`**: `"custom"` (the shipped setting), `"zero_shot"`, or `null` (follow `model.mode`).
+- **`loads.count_tolerance_logs` / `loads.count_tolerance_pct`**: how far the bay-camera and phone-photo counts of a set may differ before the set is flagged (the larger of the two; default 1 log or 5%).
 - **`video.counting_mode`**: `"hybrid"` (default; runs `"bed_delta"` first and falls back to `"grapple_drop"` if bed logs are occluded), `"bed_delta"`, or `"grapple_drop"`.
 - **`video.roi_polygon_norm`**: the fixed-camera truck-bay zone; mark it with `scripts/set_roi.py`.
 - **`video.roi_profiles` & `video.active_roi_profile`**: Built-in normalized ROI presets for `landscape_side`, `portrait_side`, and `overhead`, plus fallback `roi_polygon_norm` / explicit pixel `roi_polygon`.
@@ -333,7 +343,7 @@ All runtime parameters live in [`config/settings.yaml`](config/settings.yaml) an
 
 Observed results on the current local CPU (`torch` CPU, `mode=zero_shot`, `conf_threshold=0.20`) evaluation (`data/outputs/eval/reports/eval_summary.md`) and test suite:
 
-- **Automated Tests**: `120` tests passing across `tests/` (`pytest -v`).
+- **Automated Tests**: `141` tests passing across `tests/` (`pytest -v`).
 - **Rear-View Log Stack Audit** (`RearAuditPipeline` with CLAHE dark-log recovery and missed-log rescue; logs on the truck floor are not counted):
   - `20261212_133119.jpg`: `47` logs, `235.88 px` median, `1` thin
   - `20261212_133120.jpg`: `48` logs, `239.21 px` median, `2` thin

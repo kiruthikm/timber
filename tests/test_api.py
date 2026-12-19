@@ -600,3 +600,186 @@ def test_rear_correction_applies_the_configured_correction_factor_and_range(tmp_
         saved = client.get(data["saved_url"]).json()
         assert saved["scale_source"] == "reference_board"
         assert sum(m["volume_cft"] for m in saved["marks"]) == pytest.approx(data["volume"]["total_cft"], abs=0.01)
+
+
+# --- loads: sets of a truck load counted by the bay camera and by a phone photo -------------------
+
+
+def _upload_rear(client: TestClient, session: str, query: str = "") -> dict:
+    resp = client.post(
+        f"/analyze/rear-image?session_id={session}{query}",
+        files={"file": ("rear.jpg", io.BytesIO(_encode_dummy_jpg_bytes()), "image/jpeg")},
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def _new_load(client: TestClient, sets: int = 2, **body) -> str:
+    created = client.post("/loads", json={"plate": "TN 01 AB 1234", **body})
+    assert created.status_code == 200, created.text
+    load_id = created.json()["load_id"]
+    for _ in range(sets):
+        assert client.post(f"/loads/{load_id}/sets").status_code == 200
+    return load_id
+
+
+def test_a_load_is_built_set_by_set_and_photo_and_camera_are_compared(tmp_path: Path) -> None:
+    app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
+    stack = {"location": "stack", "source": "detected"}
+    marks = [{**stack, "x": 80 + 80 * i, "y": 100, "diameter_px": 48} for i in range(3)] + [
+        {**stack, "x": 160, "y": 180, "diameter_px": 24}
+    ]
+
+    with TestClient(app) as client:
+        load_id = _new_load(client, sets=2)
+        created = client.get(f"/loads/{load_id}").json()
+        assert created["plate"] == "TN 01 AB 1234" and [s["index"] for s in created["sets"]] == [1, 2]
+        assert load_id.startswith("TN-01-AB-1234_")
+
+        # The photo of set 1 attaches itself to the set as a draft count.
+        draft = _upload_rear(client, "photo_set1", f"&load_id={load_id}&set_index=1")
+        assert draft["load"] == {"load_id": load_id, "set_index": 1, "attached": True}
+        photo = client.get(f"/loads/{load_id}").json()["sets"][0]["photo"]
+        assert photo["session_id"] == "photo_set1" and photo["count"] == draft["total_count"] and not photo["checked"]
+
+        # The camera counted the same number of logs: the set agrees, but the photo is still a draft.
+        client.put(f"/loads/{load_id}/sets/1/video", json={"count": draft["total_count"]})
+        report = client.get(f"/loads/{load_id}").json()["report"]
+        assert report["sets"][0]["status"] == "ok" and report["status"] == "in_progress"
+
+        # Saving the checked count (one fewer log than the draft) updates the set the photo belongs to.
+        body = {"session_id": "photo_set1", "marks": marks[:3], "removed_log_ids": []}
+        saved = client.post("/corrections/rear", json=body).json()
+        assert saved["loads_updated"] == [{"load_id": load_id, "set_index": 1}]
+        report = client.get(f"/loads/{load_id}").json()["report"]
+        assert report["sets"][0]["photo_checked"] is True and report["sets"][0]["photo_count"] == 3
+        assert report["sets"][0]["difference"] == 3 - draft["total_count"]
+
+        # Set 2: the same photo again. Photos are cumulative, so nothing new is seen,
+        # while the camera counted 5 more logs: that set is flagged and the load needs review.
+        _upload_rear(client, "photo_set2", f"&load_id={load_id}&set_index=2")
+        client.put(f"/loads/{load_id}/sets/2/video", json={"count": 5})
+        report = client.get(f"/loads/{load_id}").json()["report"]
+        assert report["sets"][1]["status"] == "mismatch" and report["sets"][1]["photo_new_count"] == draft["total_count"] - 3
+        assert report["status"] == "needs_review" and "Check set" in report["message"]
+
+        listed = client.get("/loads").json()["loads"]
+        assert [row["load_id"] for row in listed] == [load_id] and listed[0]["sets"] == 2
+        assert listed[0]["status"] == "needs_review"
+
+
+def test_the_configured_tolerance_decides_what_is_a_mismatch(tmp_path: Path) -> None:
+    cfg = _build_test_config(tmp_path)
+    cfg.loads.count_tolerance_logs = 10
+    app = create_app(config=cfg, detector=_StubApiDetector())  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        load_id = _new_load(client, sets=1)
+        draft = _upload_rear(client, "tol_photo", f"&load_id={load_id}&set_index=1")
+        client.put(f"/loads/{load_id}/sets/1/video", json={"count": draft["total_count"] + 5})
+        report = client.get(f"/loads/{load_id}").json()["report"]
+        assert report["sets"][0]["status"] == "ok" and report["sets"][0]["allowed_difference"] == 10
+
+
+def test_a_video_analysis_attaches_its_count_to_a_set(tmp_path: Path) -> None:
+    app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
+    clip = _encode_dummy_mp4_bytes(tmp_path, num_frames=3)
+
+    with TestClient(app) as client:
+        load_id = _new_load(client, sets=2)
+        resp = client.post(
+            f"/analyze/video?session_id=bay_set1&load_id={load_id}&set_index=1",
+            files={"file": ("clip.mp4", io.BytesIO(clip), "video/mp4")},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["load"] == {"load_id": load_id, "set_index": 1}
+        video = client.get(f"/loads/{load_id}").json()["sets"][0]["video"]
+        assert video == {"count": 2, "source": "session", "session_id": "bay_set1"}
+
+        # The same finished video can be used for another set by its session id.
+        data = client.put(f"/loads/{load_id}/sets/2/video", json={"session_id": "bay_set1"}).json()
+        assert data["sets"][1]["video"]["count"] == 2 and data["sets"][1]["video"]["source"] == "session"
+
+        # A typed count replaces it.
+        data = client.put(f"/loads/{load_id}/sets/2/video", json={"count": 9}).json()
+        assert data["sets"][1]["video"] == {"count": 9, "source": "manual", "session_id": None}
+
+
+def test_a_live_video_run_attaches_its_final_count_to_a_set(tmp_path: Path) -> None:
+    app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
+    clip = _encode_dummy_mp4_bytes(tmp_path, num_frames=3)
+
+    with TestClient(app) as client:
+        load_id = _new_load(client, sets=1)
+        resp = client.post(
+            f"/live/video?load_id={load_id}&set_index=1", files={"file": ("clip.mp4", io.BytesIO(clip), "video/mp4")}
+        )
+        assert resp.status_code == 200, resp.text
+        assert _wait_for_live(client)["status"] == "done"
+        assert client.get(f"/loads/{load_id}").json()["sets"][0]["video"]["count"] == 2
+
+
+def test_a_session_can_be_used_as_the_photo_of_a_set_and_a_checked_count_wins(tmp_path: Path) -> None:
+    app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
+    stack = {"location": "stack", "source": "detected"}
+
+    with TestClient(app) as client:
+        load_id = _new_load(client, sets=1)
+        draft = _upload_rear(client, "loose_photo")  # not attached to anything
+        assert "load" not in draft
+        photo = client.put(f"/loads/{load_id}/sets/1/photo", json={"session_id": "loose_photo"}).json()["sets"][0]["photo"]
+        assert photo["count"] == draft["total_count"] and photo["checked"] is False
+
+        marks = [{**stack, "x": 80, "y": 100, "diameter_px": 48}, {**stack, "x": 160, "y": 100, "diameter_px": 48}]
+        client.post("/corrections/rear", json={"session_id": "loose_photo", "marks": marks, "removed_log_ids": []})
+        photo = client.put(f"/loads/{load_id}/sets/1/photo", json={"session_id": "loose_photo"}).json()["sets"][0]["photo"]
+        assert photo["count"] == 2 and photo["checked"] is True
+
+        # A correction for a photo that belongs to no load changes no load.
+        other = _upload_rear(client, "unused_photo")
+        saved = client.post("/corrections/rear", json={"session_id": "unused_photo", "marks": marks, "removed_log_ids": []}).json()
+        assert other["session_id"] == "unused_photo" and saved["loads_updated"] == []
+
+
+def test_a_photo_that_is_not_a_log_stack_is_not_attached_to_a_set(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("src.rear_audit._looks_like_log_stack", lambda candidates: False)
+
+    class _FindsNothing(_StubApiDetector):
+        def segment_rear_logs(self, image_bgr, conf=None):
+            return DetectionOutput.empty(*image_bgr.shape[:2])
+
+    app = create_app(config=_build_test_config(tmp_path), detector=_FindsNothing())  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        load_id = _new_load(client, sets=1)
+        data = _upload_rear(client, "not_a_stack", f"&load_id={load_id}&set_index=1")
+        assert data["metadata"]["stack_rejected"] is True
+        assert data["load"]["attached"] is False
+        assert client.get(f"/loads/{load_id}").json()["sets"][0]["photo"] is None
+
+
+def test_load_requests_fail_clearly_for_unknown_loads_sets_and_bad_input(tmp_path: Path) -> None:
+    app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
+    photo = {"file": ("r.jpg", io.BytesIO(_encode_dummy_jpg_bytes()), "image/jpeg")}
+
+    with TestClient(app) as client:
+        assert client.post("/loads", json={"plate": "AB/12"}).status_code == 400
+        assert client.post("/loads", json={"plate": ""}).status_code == 422
+        assert client.post("/loads", json={"plate": "AB12", "photo_scope": "both"}).status_code == 422
+        assert client.get("/loads/nothing_here").status_code == 404
+        assert client.post("/loads/nothing_here/sets").status_code == 404
+        assert client.put("/loads/nothing_here/sets/1/video", json={"count": 1}).status_code == 404
+
+        load_id = _new_load(client, sets=1)
+        assert client.put(f"/loads/{load_id}/sets/7/video", json={"count": 1}).status_code == 404
+        assert client.put(f"/loads/{load_id}/sets/1/video", json={}).status_code == 422
+        assert client.put(f"/loads/{load_id}/sets/1/video", json={"count": 1, "session_id": "x"}).status_code == 422
+        assert client.put(f"/loads/{load_id}/sets/1/video", json={"count": -1}).status_code == 422
+        assert client.put(f"/loads/{load_id}/sets/1/video", json={"session_id": "no_such_video"}).status_code == 404
+        assert client.put(f"/loads/{load_id}/sets/1/photo", json={"session_id": "no_such_photo"}).status_code == 404
+
+        # A bad target is refused before the slow analysis starts, and nothing is saved.
+        for query in ("&load_id=nothing_here&set_index=1", f"&load_id={load_id}&set_index=9", f"&load_id={load_id}"):
+            bad = client.post(f"/analyze/rear-image?session_id=refused{query}", files=photo)
+            assert bad.status_code in (400, 404), query
+        assert not (tmp_path / "outputs" / "reports" / "refused_rear_report.json").exists()

@@ -101,6 +101,12 @@ rear_audit:
   volume_correction_factor: 1.0
   volume_error_pct: null       # typical error of a total, shown as a range on the page
 
+loads:
+  # A set (one round of loading) is flagged when the bay-camera count and the phone-photo count
+  # differ by more than the larger of these two.
+  count_tolerance_logs: 1
+  count_tolerance_pct: 5.0
+
 paths:
   raw_dir: data/raw
   keyframes_dir: data/keyframes

@@ -10,7 +10,7 @@ import re
 import shutil
 import tempfile
 import threading
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from uuid import uuid4
 
 import cv2
@@ -18,7 +18,7 @@ from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from src.corrections import RearCorrection, save_rear_correction, source_image_path
 from src.detector import (
@@ -29,6 +29,14 @@ from src.detector import (
     is_out_of_memory,
 )
 from src.live import LiveSession
+from src.loads import (
+    LoadNotFound,
+    LoadStore,
+    SetNotFound,
+    SetPhoto,
+    read_json,
+    summarize_load,
+)
 from src.rear_audit import RearAuditPipeline, load_image_bgr
 from src.schemas import AppConfig, RearAuditReport, TruckSessionReport, load_settings
 from src.tag_reader import TagReaderPipeline, TagReadReport
@@ -55,6 +63,36 @@ class LiveStreamRequest(StreamAnalyzeRequest):
     """A stream to watch live; runs until stopped unless ``max_seconds`` is given."""
 
     max_seconds: Optional[float] = Field(default=None, gt=0.0)
+    # With both, the final count is attached to that set of that load when the run ends.
+    load_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_.-]+$")
+    set_index: Optional[int] = Field(default=None, ge=1)
+
+
+class LoadCreateRequest(BaseModel):
+    """A new truck load."""
+
+    plate: str = Field(..., min_length=1, max_length=40)
+    photo_scope: Literal["cumulative", "set_only"] = "cumulative"
+    notes: str = Field(default="", max_length=500)
+
+
+class SetVideoRequest(BaseModel):
+    """The bay camera's count for a set: typed in, or taken from a finished video session."""
+
+    count: Optional[int] = Field(default=None, ge=0, le=100000)
+    session_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_.-]+$")
+
+    @model_validator(mode="after")
+    def _one_of(self) -> "SetVideoRequest":
+        if (self.count is None) == (self.session_id is None):
+            raise ValueError("Give either count or session_id, not both or neither.")
+        return self
+
+
+class SetPhotoRequest(BaseModel):
+    """A rear-photo session to use as the photo of a set."""
+
+    session_id: str = Field(..., pattern=r"^[A-Za-z0-9_.-]+$")
 
 
 def _require_stream_url(raw_url: str) -> str:
@@ -330,6 +368,62 @@ def create_app(
     fastapi_app.state.outputs_dir = outputs_dir
     fastapi_app.state.live = None
     live_lock = threading.Lock()
+    fastapi_app.state.loads = LoadStore(outputs_dir)
+
+    def load_payload(load: Any) -> dict[str, Any]:
+        """A load with its sets compared, using the configured tolerance."""
+        tolerance = get_config(fastapi_app).loads
+        report = summarize_load(load, tolerance.count_tolerance_logs, tolerance.count_tolerance_pct)
+        return {**load.model_dump(), "report": report.model_dump()}
+
+    def load_target(load_id: Optional[str], set_index: Optional[int]) -> Optional[tuple[str, int]]:
+        """Check a ``load_id`` + ``set_index`` pair before any slow work starts."""
+        if load_id is None and set_index is None:
+            return None
+        if load_id is None or set_index is None:
+            raise HTTPException(status_code=400, detail="Give both load_id and set_index, or neither.")
+        try:
+            fastapi_app.state.loads.require_set(load_id, set_index)
+        except LoadNotFound:
+            raise HTTPException(status_code=404, detail="No load with this id.") from None
+        except SetNotFound:
+            raise HTTPException(status_code=404, detail=f"That load has no set {set_index}.") from None
+        return load_id, set_index
+
+    def photo_from_session(session_id: str) -> SetPhoto:
+        """The count of a rear photo session: the checked count if one was saved, else the draft."""
+        outputs_root = _resolve_outputs_dir(get_config(fastapi_app))
+        checked = read_json(outputs_root / "corrections" / f"{session_id}.json")
+        report = read_json(outputs_root / "reports" / f"{session_id}_rear_report.json")
+        if checked is None and report is None:
+            raise HTTPException(status_code=404, detail="No rear photo result with this session id.")
+        if checked is not None:
+            volume = checked.get("volume") or {}
+            return SetPhoto(
+                session_id=session_id,
+                count=int(checked["total"]),
+                volume_cft=volume.get("total_cft"),
+                checked=True,
+                scale_source=checked.get("scale_source"),
+            )
+        assert report is not None
+        scale = (report.get("metadata") or {}).get("scale") or {}
+        return SetPhoto(
+            session_id=session_id,
+            count=int(report["total_count"]),
+            volume_cft=report.get("total_volume_cft"),
+            checked=False,
+            scale_source=scale.get("source"),
+        )
+
+    def attach_video(target: Optional[tuple[str, int]], report: TruckSessionReport) -> None:
+        """Record a finished video analysis as a set's bay-camera count; never fails the analysis."""
+        if target is None:
+            return
+        try:
+            fastapi_app.state.loads.set_video(*target, report.total_count, session_id=report.session_id)
+        except (LoadNotFound, SetNotFound, ValueError, OSError):
+            logger.warning("Could not attach video %s to load set %s", report.session_id, target, exc_info=True)
 
     fastapi_app.mount(
         "/outputs",
@@ -364,8 +458,11 @@ def create_app(
     async def analyze_video(
         file: UploadFile = File(...),
         session_id: Optional[str] = Query(default=None),
+        load_id: Optional[str] = Query(default=None, pattern=r"^[A-Za-z0-9_.-]+$"),
+        set_index: Optional[int] = Query(default=None, ge=1),
     ) -> dict[str, Any]:
         """Run event-triggered timber counting and sizing on an uploaded loading video."""
+        target = load_target(load_id, set_index)
         cfg = get_config(fastapi_app)
         outputs_root = _resolve_outputs_dir(cfg)
         det = get_video_detector(fastapi_app)
@@ -389,15 +486,22 @@ def create_app(
             except RuntimeError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-        return _serialize_video_report(report, outputs_root, safe_name)
+        attach_video(target, report)
+        payload = _serialize_video_report(report, outputs_root, safe_name)
+        if target:
+            payload["load"] = {"load_id": target[0], "set_index": target[1]}
+        return payload
 
     @fastapi_app.post("/analyze/rear-image")
     async def analyze_rear_image(
         file: UploadFile = File(...),
         session_id: Optional[str] = Query(default=None),
         force: bool = Query(default=False),
+        load_id: Optional[str] = Query(default=None, pattern=r"^[A-Za-z0-9_.-]+$"),
+        set_index: Optional[int] = Query(default=None, ge=1),
     ) -> dict[str, Any]:
         """Run circular log-end counting and thin-log auditing on a rear-view image."""
+        target = load_target(load_id, set_index)
         cfg = get_config(fastapi_app)
         outputs_root = _resolve_outputs_dir(cfg)
         try:
@@ -444,6 +548,21 @@ def create_app(
         payload = _serialize_rear_report(report, outputs_root, safe_name)
         payload["source_image_url"] = _to_output_url(str(source_path), outputs_root)
         payload["yard_tags"] = yard_tags
+        if target:
+            # A photo that is not a log stack is not a count of the set, so it is not attached.
+            attached = not report.metadata.get("stack_rejected")
+            if attached:
+                fastapi_app.state.loads.set_photo(
+                    *target,
+                    SetPhoto(
+                        session_id=report.session_id,
+                        count=report.total_count,
+                        volume_cft=report.total_volume_cft,
+                        checked=False,
+                        scale_source=(report.metadata.get("scale") or {}).get("source"),
+                    ),
+                )
+            payload["load"] = {"load_id": target[0], "set_index": target[1], "attached": attached}
         return payload
 
     @fastapi_app.post("/corrections/rear")
@@ -464,7 +583,97 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         for key in ("saved_url", "labels_url"):
             result[key] = _to_output_url(result[key], outputs_root)
+        # A checked count replaces the draft count of any load set that uses this photo.
+        volume = result.get("volume") or {}
+        updated = fastapi_app.state.loads.update_photo_by_session(
+            correction.session_id, int(result["total"]), volume.get("total_cft"), checked=True
+        )
+        result["loads_updated"] = [{"load_id": lid, "set_index": idx} for lid, idx in updated]
         return result
+
+    @fastapi_app.post("/loads")
+    def create_load(request: LoadCreateRequest) -> dict[str, Any]:
+        """Start a truck load, to be filled in set by set."""
+        try:
+            load = fastapi_app.state.loads.create(request.plate, request.photo_scope, request.notes)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return load_payload(load)
+
+    @fastapi_app.get("/loads")
+    def list_loads() -> dict[str, Any]:
+        """The saved loads, newest first, with where each stands."""
+        rows = []
+        for load in fastapi_app.state.loads.all_loads():
+            payload = load_payload(load)["report"]
+            rows.append(
+                {
+                    "load_id": load.load_id,
+                    "plate": load.plate,
+                    "created_at": load.created_at,
+                    "photo_scope": load.photo_scope,
+                    "sets": len(load.sets),
+                    "status": payload["status"],
+                    "photo_total": payload["photo_total"],
+                    "video_total": payload["video_total"],
+                    "message": payload["message"],
+                }
+            )
+        return {"loads": rows}
+
+    def _find_load(load_id: str) -> Any:
+        try:
+            return fastapi_app.state.loads.get(load_id)
+        except LoadNotFound:
+            raise HTTPException(status_code=404, detail="No load with this id.") from None
+
+    @fastapi_app.get("/loads/{load_id}")
+    def get_load(load_id: str) -> dict[str, Any]:
+        """One load with its sets and the photo and camera counts compared."""
+        return load_payload(_find_load(load_id))
+
+    @fastapi_app.post("/loads/{load_id}/sets")
+    def add_load_set(load_id: str) -> dict[str, Any]:
+        """Add the next set (round of loading) to a load."""
+        store = fastapi_app.state.loads
+        try:
+            store.add_set(load_id)
+            return load_payload(store.get(load_id))
+        except LoadNotFound:
+            raise HTTPException(status_code=404, detail="No load with this id.") from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @fastapi_app.put("/loads/{load_id}/sets/{index}/video")
+    def set_load_video(load_id: str, index: int, request: SetVideoRequest) -> dict[str, Any]:
+        """Set the bay camera's count for a set: typed in, or from a finished video session."""
+        count = request.count
+        if request.session_id is not None:
+            outputs_root = _resolve_outputs_dir(get_config(fastapi_app))
+            saved = read_json(outputs_root / "reports" / f"{request.session_id}_video_report.json")
+            if saved is None or "total_count" not in saved:
+                raise HTTPException(status_code=404, detail="No video result with this session id.")
+            count = int(saved["total_count"])
+        assert count is not None
+        try:
+            load = fastapi_app.state.loads.set_video(load_id, index, count, session_id=request.session_id)
+        except LoadNotFound:
+            raise HTTPException(status_code=404, detail="No load with this id.") from None
+        except SetNotFound:
+            raise HTTPException(status_code=404, detail=f"That load has no set {index}.") from None
+        return load_payload(load)
+
+    @fastapi_app.put("/loads/{load_id}/sets/{index}/photo")
+    def set_load_photo(load_id: str, index: int, request: SetPhotoRequest) -> dict[str, Any]:
+        """Use an analysed rear photo as the photo of a set."""
+        photo = photo_from_session(request.session_id)
+        try:
+            load = fastapi_app.state.loads.set_photo(load_id, index, photo)
+        except LoadNotFound:
+            raise HTTPException(status_code=404, detail="No load with this id.") from None
+        except SetNotFound:
+            raise HTTPException(status_code=404, detail=f"That load has no set {index}.") from None
+        return load_payload(load)
 
     @fastapi_app.post("/analyze/stream")
     async def analyze_stream(payload: StreamAnalyzeRequest) -> dict[str, Any]:
@@ -531,6 +740,7 @@ def create_app(
         max_seconds: Optional[float] = None,
         is_camera: bool = False,
         cleanup_dir: Optional[str] = None,
+        target: Optional[tuple[str, int]] = None,
     ) -> dict[str, Any]:
         """Start the single background session, refusing while another one runs."""
         cfg = get_config(fastapi_app)
@@ -549,6 +759,7 @@ def create_app(
                     on_frame=session.on_frame,
                     live=is_camera,
                 )
+                attach_video(target, report)
                 return _serialize_video_report(report, outputs_root, label)
             finally:
                 if cleanup_dir:
@@ -572,6 +783,7 @@ def create_app(
     def live_stream(payload: LiveStreamRequest) -> dict[str, Any]:
         """Start watching an RTSP/HTTP camera stream."""
         stream_url = _require_stream_url(payload.rtsp_url)
+        target = load_target(payload.load_id, payload.set_index)
         return _start_live(
             stream_url,
             label=redact_url(stream_url),
@@ -579,14 +791,18 @@ def create_app(
             roi_profile=payload.roi_profile,
             max_seconds=payload.max_seconds,
             is_camera=True,
+            target=target,
         )
 
     @fastapi_app.post("/live/video")
     async def live_video(
         file: UploadFile = File(...),
         roi_profile: Optional[str] = Query(default=None),
+        load_id: Optional[str] = Query(default=None, pattern=r"^[A-Za-z0-9_.-]+$"),
+        set_index: Optional[int] = Query(default=None, ge=1),
     ) -> dict[str, Any]:
         """Analyze an uploaded clip in the background so its progress can be watched."""
+        target = load_target(load_id, set_index)
         safe_name = _sanitize_filename(file.filename, "upload_video.mp4")
         tmp_dir = tempfile.mkdtemp(prefix="timber_live_")
         upload_path = Path(tmp_dir) / safe_name
@@ -601,6 +817,7 @@ def create_app(
             session_id=f"{Path(safe_name).stem}_{uuid4().hex[:8]}",
             roi_profile=roi_profile,
             cleanup_dir=tmp_dir,
+            target=target,
         )
 
     @fastapi_app.get("/live")

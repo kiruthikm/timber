@@ -58,6 +58,16 @@
   .log-table td.num { text-align:right; font-variant-numeric:tabular-nums; }
   .log-table tr.total td { font-weight:600; }
   .volume label { color:var(--muted); font-size:13px; }
+  .chip { display:inline-block; padding:2px 10px; border-radius:10px; font-size:12px; background:#ecebe6; color:var(--muted); }
+  .chip.ok { background:#d9f2e0; color:#1b6b34; }
+  .chip.mismatch, .chip.check_photo, .chip.needs_review { background:#fde2e0; color:var(--bad); }
+  .chip.in_progress, .chip.no_photo, .chip.no_video { background:#fff1c9; color:#7a5b00; }
+  table.sets, table.loads { border-collapse:collapse; width:100%; font-size:14px; }
+  table.sets th, table.sets td, table.loads th, table.loads td { padding:6px 8px; border-bottom:1px solid var(--line);
+                                                               text-align:left; vertical-align:top; }
+  table.sets input[type=number] { font:inherit; width:80px; padding:5px; border:1px solid var(--line); border-radius:6px; }
+  table.sets td.num { font-variant-numeric:tabular-nums; }
+  table.sets .small { color:var(--muted); font-size:12px; }
   .volume input[type=number] { font:inherit; width:90px; padding:6px; border:1px solid var(--line); border-radius:6px; }
 </style>
 </head>
@@ -69,6 +79,7 @@
 <main>
   <nav role="tablist">
     <button role="tab" data-tab="rear" aria-selected="true">Rear stack photo</button>
+    <button role="tab" data-tab="loads" aria-selected="false">Truck loads</button>
     <button role="tab" data-tab="tags" aria-selected="false">Yard tags photo</button>
     <button role="tab" data-tab="video" aria-selected="false">Loading video</button>
     <button role="tab" data-tab="live" aria-selected="false">Live camera</button>
@@ -84,6 +95,28 @@
       <div class="error" hidden></div>
     </form>
     <div id="rear-result"></div>
+  </section>
+
+  <section id="tab-loads" hidden>
+    <form class="card" id="load-form">
+      <div class="row">
+        <input type="text" id="load-plate" placeholder="Truck plate, e.g. TN 01 AB 1234" maxlength="40" required>
+        <label>Each phone photo shows
+          <select id="load-scope">
+            <option value="cumulative">the whole stack so far</option>
+            <option value="set_only">only the logs of its own set</option>
+          </select></label>
+        <button class="primary">Start load</button>
+      </div>
+      <p class="hint">A load is one truck, loaded in sets (rounds). The bay camera counts each set; after each set, take a
+        phone photo of the rear of the stack. This page compares the two counts set by set, so a set that was missed or
+        counted twice shows up while the truck is still here.</p>
+      <div class="error" hidden></div>
+    </form>
+    <div id="load-list"></div>
+    <div id="load-message" class="error" hidden></div>
+    <div id="load-detail"></div>
+    <div id="load-photo"></div>
   </section>
 
   <section id="tab-tags" hidden>
@@ -105,6 +138,9 @@
         <label>Camera angle <select class="roi"></select></label>
         <button class="primary">Analyze video</button>
       </div>
+      <div class="row" style="margin-top:10px">
+        <label>Count into <select class="load-pick"></select> <select class="set-pick" hidden></select></label>
+      </div>
       <p class="hint">Frames appear as they are analyzed. On a computer without a GPU this is slower than playback.</p>
       <div class="error" hidden></div>
     </form>
@@ -116,6 +152,9 @@
         <input type="text" id="live-url" placeholder="rtsp://user:password@camera-address:554/stream" required>
         <label>Camera angle <select class="roi"></select></label>
         <button class="primary">Start live view</button>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <label>Count into <select class="load-pick"></select> <select class="set-pick" hidden></select></label>
       </div>
       <p class="hint">Takes an RTSP or HTTP camera address. A phone camera app that serves a video address also works.</p>
       <div class="error" hidden></div>
@@ -197,6 +236,7 @@ document.querySelectorAll("nav button").forEach((button) => {
       $(`tab-${other.dataset.tab}`).hidden = !selected;
     });
     $("monitor").hidden = !(hasSession && ["video", "live"].includes(button.dataset.tab));
+    if (button.dataset.tab === "loads" || ["video", "live"].includes(button.dataset.tab)) refreshLoads();
   });
 });
 
@@ -207,6 +247,11 @@ async function countRear(force) {
     showNoStack(data);
     return;
   }
+  $("rear-result").replaceChildren(...rearResultNodes(data));
+}
+
+// The draft count, its warnings and the editor, for a photo that looks like a log stack.
+function rearResultNodes(data, onSaved) {
   const methods = data.metadata.detection_method;
   const shapeOnly = methods.total - methods.primary;
   const nodes = [warn("Draft count. Check it on the photo below, then save the checked count.")];
@@ -224,11 +269,11 @@ async function countRear(force) {
   }
   nodes.push(
     rearEditor(data, [stat(skipped ? "not run" : methods.primary, "found by AI model"),
-      stat(shapeOnly, "found by shape only")]),
+      stat(shapeOnly, "found by shape only")], onSaved),
     el("p", {},
       el("a", {href: data.annotated_image_path, target: "_blank"}, "Open annotated image"), " · ",
       el("a", {href: data.report_path, target: "_blank"}, "Open full report (JSON)")));
-  $("rear-result").replaceChildren(...nodes);
+  return nodes;
 }
 
 onSubmit("rear-form", () => countRear(false));
@@ -263,7 +308,7 @@ function svgEl(tag, attrs = {}, ...children) {
 }
 
 // Editable view of a rear result: click to remove, restore or add a log; drag to draw one.
-function rearEditor(data, extraStats) {
+function rearEditor(data, extraStats, onSaved) {
   const width = data.metadata.image_width;
   const height = data.metadata.image_height;
   const typical = data.median_diameter_px || Math.min(width, height) * 0.07;
@@ -550,6 +595,7 @@ function rearEditor(data, extraStats) {
         result.labels_url ? " · Training labels saved too."
           : ` · No training labels yet: ${result.unsized} log(s) have no outline. Click each blue dot to `
             + "remove it, then drag a circle over that log's end and save again.");
+      if (onSaved) onSaved(result);
     } catch (error) {
       status.textContent = `Not saved: ${error.message}`;
     } finally {
@@ -605,6 +651,63 @@ onSubmit("tags-form", async () => {
 let hasSession = false;
 let polling = false;
 let shownFrames = -1;
+
+// ---- Truck loads (rendering)
+// A truck is loaded in sets. Each set has the bay camera's count and a phone photo; the server compares them.
+const LOAD_STATUS = {empty: "no sets yet", in_progress: "in progress", needs_review: "needs review", ok: "all sets agree"};
+const SET_STATUS = {ok: "agree", mismatch: "check", check_photo: "check photo", no_video: "no camera count",
+  no_photo: "waiting for photo", empty: "empty"};
+const chip = (status, labels) => el("span", {class: `chip ${status}`}, labels[status] || status);
+const signed = (n) => (n === null || n === undefined ? "–" : n > 0 ? `+${n}` : String(n));
+
+function loadView(data, actions) {
+  const report = data.report;
+  const byIndex = new Map(report.sets.map((result) => [result.index, result]));
+  const volume = report.volume_cft === null ? "–" : report.volume_cft.toFixed(1);
+  const head = el("tr", {}, ...["Set", "Bay camera count", "Phone photo", "New in this set", "Photo − camera", "Status"]
+    .map((name) => el("th", {}, name)));
+  const rows = data.sets.map((set) => {
+    const result = byIndex.get(set.index) || {};
+    const countBox = el("input", {type: "number", min: "0", step: "1", "aria-label": `Camera count, set ${set.index}`});
+    countBox.value = set.video ? String(set.video.count) : "";
+    const saveCount = el("button", {type: "button"}, "Save");
+    saveCount.addEventListener("click", () => actions.saveVideo(set.index, countBox.value));
+    const photoBox = el("input", {type: "file", accept: "image/*", "aria-label": `Photo, set ${set.index}`});
+    const sendPhoto = el("button", {type: "button"}, set.photo ? "Retake" : "Count photo");
+    sendPhoto.addEventListener("click", () => actions.uploadPhoto(set.index, photoBox));
+    const photoNote = set.photo
+      ? el("div", {class: "small"}, `${set.photo.count} logs in the photo · ${set.photo.checked ? "checked" : "draft, not checked yet"}`)
+      : el("div", {class: "small"}, "no photo yet");
+    const newVolume = result.photo_new_volume_cft === null || result.photo_new_volume_cft === undefined
+      ? "" : ` · ${result.photo_new_volume_cft.toFixed(1)} cft`;
+    return el("tr", {},
+      el("td", {}, String(set.index)),
+      el("td", {}, countBox, " ", saveCount,
+        set.video && set.video.source === "session" ? el("div", {class: "small"}, "from a video analysis") : ""),
+      el("td", {}, photoBox, " ", sendPhoto, photoNote),
+      el("td", {class: "num"}, result.photo_new_count === null || result.photo_new_count === undefined
+        ? "–" : `${result.photo_new_count}${newVolume}`),
+      el("td", {class: "num"}, signed(result.difference)),
+      el("td", {}, chip(result.status || "empty", SET_STATUS), el("div", {class: "small"}, result.message || "")));
+  });
+  const addSet = el("button", {type: "button"}, "Add next set");
+  addSet.addEventListener("click", () => actions.addSet());
+  return [
+    el("div", {class: "card"},
+      el("h3", {style: "margin:0 0 8px"}, `${data.plate} `, chip(report.status, LOAD_STATUS)),
+      el("p", {class: "hint", style: "margin:0 0 12px"}, report.message),
+      el("div", {class: "stats"},
+        stat(report.photo_total, "logs by phone photo"), stat(report.video_total, "logs by bay camera"),
+        stat(signed(report.difference), "photo − camera"), stat(volume, "cft by photo")),
+      data.sets.length ? el("table", {class: "sets"}, el("thead", {}, head), el("tbody", {}, ...rows))
+        : el("p", {class: "hint"}, "No sets yet. Add the first set when loading starts."),
+      el("div", {class: "row", style: "margin-top:12px"}, addSet,
+        el("span", {class: "hint", style: "margin:0"}, data.photo_scope === "cumulative"
+          ? "Each photo shows the whole stack, so a set's new logs are the photo's count minus the previous photo's."
+          : "Each photo shows only its own set's logs."))),
+  ];
+}
+// ---- end truck loads (rendering)
 
 function render(session) {
   const running = session.status === "starting" || session.status === "running";
@@ -666,8 +769,129 @@ function watch(session) {
 
 const roi = (form) => form.querySelector(".roi").value || null;
 
+// ---- Truck loads (page behaviour)
+let loadRows = [];
+let openLoadId = null;
+const JSON_HEADERS = {"Content-Type": "application/json"};
+
+function loadMessage(text) {
+  $("load-message").textContent = text;
+  $("load-message").hidden = !text;
+}
+
+function renderLoadList() {
+  const rows = loadRows.map((row) => {
+    const open = el("button", {type: "button"}, "Open");
+    open.addEventListener("click", () => { openLoadId = row.load_id; $("load-photo").replaceChildren(); refreshLoads(); });
+    return el("tr", {},
+      el("td", {}, row.plate), el("td", {}, row.created_at.replace("T", " ")), el("td", {}, String(row.sets)),
+      el("td", {}, `${row.photo_total} photo / ${row.video_total} camera`), el("td", {}, chip(row.status, LOAD_STATUS)),
+      el("td", {}, open));
+  });
+  $("load-list").replaceChildren(loadRows.length
+    ? el("div", {class: "card"}, el("table", {class: "loads"},
+      el("thead", {}, el("tr", {}, ...["Truck", "Started", "Sets", "Logs", "Status", ""].map((name) => el("th", {}, name)))),
+      el("tbody", {}, ...rows)))
+    : el("p", {class: "hint"}, "No loads yet."));
+}
+
+async function showLoad(id) {
+  const data = await api(`/loads/${encodeURIComponent(id)}`);
+  $("load-detail").replaceChildren(...loadView(data, loadActions(id)));
+}
+
+async function refreshLoads() {
+  loadMessage("");
+  try {
+    loadRows = (await api("/loads")).loads;
+    if (openLoadId && !loadRows.some((row) => row.load_id === openLoadId)) openLoadId = null;
+    renderLoadList();
+    refreshPickers();
+    if (openLoadId) await showLoad(openLoadId);
+    else $("load-detail").replaceChildren();
+  } catch (error) {
+    loadMessage(error.message);
+  }
+}
+
+function loadActions(id) {
+  const base = `/loads/${encodeURIComponent(id)}`;
+  const attempt = async (work) => {
+    try { loadMessage(""); await work(); } catch (error) { loadMessage(error.message); }
+  };
+  return {
+    addSet: () => attempt(async () => { await api(`${base}/sets`, {method: "POST"}); await refreshLoads(); }),
+    saveVideo: (index, value) => attempt(async () => {
+      if (value === "" || !(Number(value) >= 0)) throw new Error("Type the number of logs the camera counted.");
+      await api(`${base}/sets/${index}/video`, {method: "PUT", headers: JSON_HEADERS,
+        body: JSON.stringify({count: Math.round(Number(value))})});
+      await refreshLoads();
+    }),
+    uploadPhoto: (index, input) => attempt(async () => {
+      if (!input.files.length) throw new Error("Choose the photo of this set first.");
+      const body = new FormData();
+      body.append("file", input.files[0]);
+      $("load-photo").replaceChildren(el("p", {class: "hint"}, "Counting the logs in the photo…"));
+      const data = await api(`/analyze/rear-image?load_id=${encodeURIComponent(id)}&set_index=${index}`, {method: "POST", body});
+      if (data.metadata.stack_rejected) {
+        $("load-photo").replaceChildren(warn("This does not look like a photo of a log stack, so it was not used for set "
+          + `${index}. Take the photo again from behind the truck.`));
+        return;
+      }
+      $("load-photo").replaceChildren(
+        el("h3", {}, `Set ${index}: check the photo count`),
+        warn(`Attached to set ${index} as a draft. Fix any wrong marks, then save the checked count to confirm it.`),
+        ...rearResultNodes(data, () => refreshLoads()));
+      await refreshLoads();
+    }),
+  };
+}
+
+onSubmit("load-form", async () => {
+  const created = await api("/loads", {method: "POST", headers: JSON_HEADERS,
+    body: JSON.stringify({plate: $("load-plate").value, photo_scope: $("load-scope").value})});
+  $("load-plate").value = "";
+  openLoadId = created.load_id;
+  $("load-photo").replaceChildren();
+  await refreshLoads();
+});
+
+// The video and live forms can count straight into a set of a load.
+function syncSetPicker(loadPick) {
+  const setPick = loadPick.parentNode.querySelector("select.set-pick");
+  const row = loadRows.find((item) => item.load_id === loadPick.value);
+  setPick.hidden = !row || row.sets === 0;
+  if (setPick.hidden) return;
+  const keep = setPick.value;
+  setPick.replaceChildren(...Array.from({length: row.sets}, (_, i) => el("option", {value: String(i + 1)}, `set ${i + 1}`)));
+  setPick.value = keep && Number(keep) <= row.sets ? keep : String(row.sets);
+}
+
+function refreshPickers() {
+  document.querySelectorAll("select.load-pick").forEach((select) => {
+    const keep = select.value;
+    select.replaceChildren(el("option", {value: ""}, "not part of a load"),
+      ...loadRows.map((row) => el("option", {value: row.load_id}, `${row.plate} (${row.sets} sets)`)));
+    select.value = loadRows.some((row) => row.load_id === keep) ? keep : "";
+    syncSetPicker(select);
+  });
+}
+
+function loadTarget(form) {
+  const load = form.querySelector(".load-pick").value;
+  const picker = form.querySelector(".set-pick");
+  return load && !picker.hidden && picker.value ? {load_id: load, set_index: Number(picker.value)} : null;
+}
+
+document.querySelectorAll("select.load-pick").forEach((select) => select.addEventListener("change", () => syncSetPicker(select)));
+// ---- end truck loads (page behaviour)
+
 onSubmit("video-form", async (form) => {
-  const query = roi(form) ? `?roi_profile=${encodeURIComponent(roi(form))}` : "";
+  const params = new URLSearchParams();
+  if (roi(form)) params.set("roi_profile", roi(form));
+  const target = loadTarget(form);
+  if (target) { params.set("load_id", target.load_id); params.set("set_index", String(target.set_index)); }
+  const query = params.toString() ? `?${params}` : "";
   watch(await api(`/live/video${query}`, {method: "POST", body: fileBody("video-file")}));
 });
 
@@ -675,7 +899,7 @@ onSubmit("live-form", async (form) => {
   watch(await api("/live/stream", {
     method: "POST",
     headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({rtsp_url: $("live-url").value, roi_profile: roi(form)}),
+    body: JSON.stringify({rtsp_url: $("live-url").value, roi_profile: roi(form), ...(loadTarget(form) || {})}),
   }));
 });
 
@@ -694,6 +918,8 @@ document.querySelectorAll("select.roi").forEach((select) => {
     el("option", {value: "portrait_side"}, "Side, portrait"),
     el("option", {value: "overhead"}, "Overhead"));
 });
+
+refreshLoads();
 
 api("/health")
   .then((data) => {
