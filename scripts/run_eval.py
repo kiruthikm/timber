@@ -396,7 +396,7 @@ def render_eval_markdown(summary: dict[str, Any]) -> str:
     if rear_rows:
         lines.extend(
             [
-                "| Image | Total | Stack | Floor Poles | Median (px) | Thin | Method (P/H/C/F) | Elapsed (s) |",
+                "| Image | Total | Stack | Floor Poles | Median (px) | Thin | Method (P/H/C/R/F) | Elapsed (s) |",
                 "| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |",
             ]
         )
@@ -404,7 +404,7 @@ def render_eval_markdown(summary: dict[str, Any]) -> str:
             dm = row.get("detection_method", {})
             method_str = (
                 f"{dm.get('primary', 0)}/{dm.get('hough', 0)}/"
-                f"{dm.get('contour', 0)}/{dm.get('floor_pole', 0)}"
+                f"{dm.get('contour', 0)}/{dm.get('rescue', 0)}/{dm.get('floor_pole', 0)}"
             )
             stack_cnt = row.get("stack_logs_count", row["total_count"])
             poles_cnt = row.get("floor_poles_count", 0)

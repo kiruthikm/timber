@@ -11,6 +11,7 @@ Computer vision prototype and FastAPI service for automated timber truck loading
 - **Rear-View Stack & Floor-Pole Audit (`src/rear_audit.py`)**
   - Loads phone photos upright via EXIF orientation (`load_image_bgr`).
   - Combines primary `TimberDetector.segment_rear_logs` detections with a localized truck-bed HoughCircles + CLAHE dark-log recovery + circular contour fallback, wall/overlap outlier suppression, and oblique truck-floor pole detection (`floor_poles_count`).
+  - A last **rescue pass** looks for logs the circle finders miss because their outline is faint: it only searches free-space holes inside the stack and circles the finders rejected, snaps a candidate outline to the edge from several starting points, and adds it only when the outline is clear all the way round, the right size, and enclosed by neighbours (so a log lying on the truck floor is not added). It only adds logs - it never moves or removes a confirmed one - and they are reported as `detection_method.rescue` (`R=` in the photo banner). A log half-hidden behind the floor logs can still be missed.
   - Floor logs are included in the total but are not sized or flagged; `confidence` is reported only for model detections.
   - Flags thin stack cross-sections relative to the stack median (`thin_diameter_ratio`) and exposes stack-only mask/polygon exports (`extract_log_masks`, `export_yolo_seg_labels`) for dataset prelabeling.
 - **Yard Log Tag & Painted-ID Reader (`src/tag_reader.py`)**
@@ -43,13 +44,14 @@ timber/
 │   ├── run_prototype.py           # Run rear audit + video loading CLI prototype
 │   ├── run_tag_reader.py          # Run yard yellow SUN tag & painted-ID cropper
 │   ├── set_roi.py                 # Click the truck-bay zone on a camera frame, print config lines
+│   ├── eval_rear_corrections.py   # Score the rear audit against the hand-checked corrections
 │   └── run_eval.py                # Full-corpus rear, video, and confidence-sweep evaluator
 ├── src/
 │   ├── __init__.py
 │   ├── api.py                     # FastAPI service + /outputs static mount
 │   ├── detector.py                # TimberDetector (zero-shot YOLO-World+SAM & custom YOLOv11-seg)
 │   ├── geometry.py                # minAreaRect sizing, homography calibration, vectorized mask IoU
-│   ├── rear_audit.py              # RearAuditPipeline (stack circles, CLAHE recovery, floor poles)
+│   ├── rear_audit.py              # RearAuditPipeline (stack circles, CLAHE recovery, missed-log rescue, floor poles)
 │   ├── schemas.py                 # Pydantic v2 configs & report models + load_settings
 │   ├── tag_reader.py              # TagReaderPipeline (yellow circular tags + painted-ID crops)
 │   ├── video_pipeline.py          # VideoLoadingPipeline (state machine, pan guard, delta/grapple drop)
@@ -61,6 +63,7 @@ timber/
 │   ├── test_detector.py
 │   ├── test_docker_consistency.py
 │   ├── test_eval.py
+│   ├── test_eval_rear_corrections.py
 │   ├── test_geometry.py
 │   ├── test_rear_audit.py
 │   ├── test_schemas.py
@@ -271,6 +274,16 @@ python scripts/run_eval.py --output-dir data/outputs/eval
 
 Flags: `--config`, `--roi-profile`, `--videos`, `--rear-images`, `--sweep-images`, `--sweep-confs` (default `0.20 0.10 0.05`), `--dataset-manifest`, `--max-seconds`, `--skip-videos`, `--skip-rear`, `--skip-sweep`.
 
+### Scoring the Rear Audit Against Hand-Checked Counts
+
+Every count saved from the demo page is stored in `data/outputs/corrections/`. This script re-runs the audit on the original photo of each record and reports how many of the logs you confirmed it now finds, how many of the logs you had to add by hand it now finds, and how many marks it makes that you did not confirm:
+
+```bash
+python scripts/eval_rear_corrections.py
+```
+
+Flags: `--config`, `--corrections-dir`, `--session` (score one record), `--with-model` (also run the detector model; off by default because the model finds nothing on these photos). The numbers are only as independent as the records: the pass was tuned on the same three photos, so treat them as a regression check, not as an accuracy estimate for new loads.
+
 ## FastAPI Endpoints
 
 Static artifacts (annotated snapshots, annotated videos, JSON reports) are mounted at `/outputs` from `config.paths.outputs_dir`.
@@ -312,11 +325,12 @@ All runtime parameters live in [`config/settings.yaml`](config/settings.yaml) an
 
 Observed results on the current local CPU (`torch` CPU, `mode=zero_shot`, `conf_threshold=0.20`) evaluation (`data/outputs/eval/reports/eval_summary.md`) and test suite:
 
-- **Automated Tests**: `55` tests passing across `tests/` (`pytest -v`).
-- **Rear-View Stack + Floor-Pole Audit** (`RearAuditPipeline` with CLAHE dark-log recovery & oblique floor-pole pass):
-  - `20261212_133119.jpg`: `51` total (`46` stack, `5` floor marks), `239.70 px` stack median, `0` thin
-  - `20261212_133120.jpg`: `51` total (`47` stack, `4` floor marks), `236.83 px` stack median, `2` thin
-  - `20261212_133121.jpg`: `51` total (`46` stack, `5` floor marks), `247.19 px` stack median, `5` thin
+- **Automated Tests**: `88` tests passing across `tests/` (`pytest -v`).
+- **Rear-View Stack + Floor-Pole Audit** (`RearAuditPipeline` with CLAHE dark-log recovery, missed-log rescue & oblique floor-pole pass):
+  - `20261212_133119.jpg`: `52` total (`47` stack, `5` floor marks), `235.88 px` stack median, `1` thin
+  - `20261212_133120.jpg`: `52` total (`48` stack, `4` floor marks), `239.21 px` stack median, `2` thin
+  - `20261212_133121.jpg`: `53` total (`48` stack, `5` floor marks), `246.71 px` stack median, `5` thin
+  - Against the 6 hand-checked records for these photos (`scripts/eval_rear_corrections.py`): `286` of `287` confirmed logs found, `7` of the `8` logs added by hand found (the rescue pass recovers the faint ones; the one still missed is half-hidden behind floor logs), and `0` marks the check did not confirm. Before the rescue pass the three photos gave `46`/`47`/`46` stack logs and none of the four faint ones were found.
 - **Yard Tag Reader** (`scripts/run_tag_reader.py` on `20261212_133406.jpg`): `10` of `10` yellow circular tags detected and all `10` numbers read correctly; `9` painted-ID crops.
 - **Video Loading Evaluation** (`1,188` sampled frames across all `6` raw `.mp4` clips, `counting_mode=hybrid`):
   - Grapple ROI tracking and state transitions (`1`–`9` `CLEAR` events per clip) with handheld pan guarding (`1`–`26` `pan_paused_frames` on moving handheld clips; `0` on steady `20261212_132318.mp4`).

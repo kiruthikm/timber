@@ -17,7 +17,9 @@ from src.rear_audit import (
     RearAuditPipeline,
     _LogCandidate,
     _looks_like_log_stack,
+    _free_space_seeds,
     _is_overlapping_candidate,
+    _snap_outline,
     load_image_bgr,
 )
 from src.schemas import AppConfig, RearAuditReport
@@ -115,6 +117,97 @@ def test_rear_audit_pipeline_detects_thin_logs_and_writes_outputs(tmp_path: Path
     assert parsed["total_count"] == 4
     assert parsed["thin_count"] == 1
     assert parsed["metadata"]["hybrid_fallback_used"] is False
+
+
+def _grid_scene(missing_log: bool) -> tuple[np.ndarray, list[_LogCandidate]]:
+    """A 3x3 grid of lit log ends on dark gaps. The middle one is a faint log or an empty gap.
+
+    Returns the photo and the eight outer logs as already-accepted candidates.
+    """
+    image = np.full((700, 700, 3), 28, dtype=np.uint8)
+    radius, centres = 70, [(160 + 170 * i, 160 + 170 * j) for j in range(3) for i in range(3)]
+    existing: list[_LogCandidate] = []
+    for cx, cy in centres:
+        is_middle = (cx, cy) == (330, 330)
+        if is_middle and not missing_log:
+            continue  # an empty gap
+        shade = 95 if is_middle else 150  # the middle log is dimmer, so the circle finders skip it
+        cv2.circle(image, (cx, cy), radius, (shade * 0.8, shade * 0.9, shade), -1, cv2.LINE_AA)
+        cv2.circle(image, (cx, cy), 48, (shade * 0.6, shade * 0.7, shade * 0.8), 2, cv2.LINE_AA)  # growth ring
+        if not is_middle:
+            existing.append(
+                _LogCandidate(
+                    center_xy=(float(cx), float(cy)),
+                    diameter_px=2.0 * radius,
+                    circularity=0.9,
+                    area_px=math.pi * radius * radius,
+                    confidence=0.45,
+                    method="hough",
+                )
+            )
+    return cv2.GaussianBlur(image, (0, 0), 1.2), existing
+
+
+def _rescue_pipeline() -> RearAuditPipeline:
+    cfg = AppConfig()
+    cfg.rear_audit.min_area_px = 200
+    return RearAuditPipeline(
+        config=cfg,
+        detector=_MockRearDetector(DetectionOutput.empty(700, 700)),  # type: ignore[arg-type]
+        enable_hybrid_fallback=False,
+    )
+
+
+def test_free_space_seeds_find_the_hole_where_a_log_is_missing() -> None:
+    """The middle of a ring of logs is a seed; a full grid, with only small gaps, has none."""
+    _, around_hole = _grid_scene(missing_log=True)
+    seeds = _free_space_seeds(around_hole)
+    assert any(math.hypot(x - 330, y - 330) < 25 for x, y in seeds)
+
+    full = around_hole + [
+        _LogCandidate((330.0, 330.0), 140.0, 0.9, math.pi * 70**2, 0.45, "hough")
+    ]
+    assert not any(math.hypot(x - 330, y - 330) < 25 for x, y in _free_space_seeds(full))
+
+
+def test_rescue_adds_a_faint_log_in_a_hole_and_leaves_accepted_logs_alone() -> None:
+    """A log with a visible outline in the hole is added; the eight accepted logs are untouched."""
+    image, existing = _grid_scene(missing_log=True)
+    rescued = _rescue_pipeline()._rescue_missed_logs(image, list(existing), [])
+
+    assert len(rescued) == len(existing) + 1
+    assert all(a is b for a, b in zip(rescued, existing))  # same objects, same sizes, same places
+    added = rescued[-1]
+    assert added.method == "rescue"
+    assert math.hypot(added.center_xy[0] - 330, added.center_xy[1] - 330) < 12
+    assert added.diameter_px == pytest.approx(140.0, rel=0.15)
+
+
+def test_rescue_ignores_an_empty_gap_between_logs() -> None:
+    """The same hole with nothing in it is a dark gap: the outline around it belongs to the neighbours."""
+    image, existing = _grid_scene(missing_log=False)
+    assert _rescue_pipeline()._rescue_missed_logs(image, list(existing), []) == existing
+
+
+def test_rescue_needs_a_stack_to_reason_about() -> None:
+    """With fewer than eight accepted logs there is no stack, so nothing is added."""
+    image, existing = _grid_scene(missing_log=True)
+    few = existing[:5]
+    assert _rescue_pipeline()._rescue_missed_logs(image, list(few), []) == few
+
+
+def test_snap_outline_follows_the_edge_from_an_off_centre_start() -> None:
+    """Starting 30% of a radius off, the circle settles on the log's own centre and size."""
+    image = np.full((400, 400, 3), 30, dtype=np.uint8)
+    cv2.circle(image, (200, 200), 80, (110, 130, 170), -1, cv2.LINE_AA)
+    smooth = cv2.GaussianBlur(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), (0, 0), 2.0).astype(np.float32)
+
+    outline = _snap_outline(smooth, 200 + 24, 200 - 24, 72.0, sigma=2.0)
+
+    assert outline is not None
+    assert outline.center_xy == pytest.approx((200.0, 200.0), abs=4.0)
+    assert outline.radius == pytest.approx(80.0, abs=4.0)
+    assert outline.edge_cover > 0.9 and outline.lit_face > 0.9 and outline.fit_rms < 0.05
 
 
 def _three_log_detection(h: int, w: int) -> DetectionOutput:

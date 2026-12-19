@@ -19,7 +19,7 @@ from src.geometry import classify_batch_sizes, estimate_circle_diameter_px
 from src.schemas import AppConfig, RearAuditReport, RearLogRecord, SizeFlag
 from src.volume import LoadVolume, estimate_load_volume
 
-DetectionMethod = Literal["primary", "hough", "contour", "floor_pole"]
+DetectionMethod = Literal["primary", "hough", "contour", "rescue", "floor_pole"]
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +145,199 @@ def _looks_like_log_stack(candidates: list[_LogCandidate]) -> bool:
     overlapping = float(np.median(gaps.min(axis=1))) < -0.08 * float(np.median(diameters))
     uneven = float(diameters.std() / diameters.mean()) > 0.23
     return not (uneven and overlapping)
+
+
+# --- Rescue pass: logs the circle finders miss because their outline is faint -----------------
+# A missed log leaves a hole in the stack where a log-sized disc fits and no accepted log
+# lies. An empty gap between logs looks the same to the geometry, so a hole is only kept when
+# the image shows a log there: an outline all the way round, with the inside brighter than
+# the outside (a log end lit against dark gaps; the walls of an empty gap are the reverse).
+_RESCUE_MIN_EXISTING = 8  # needs a stack of accepted logs to reason about
+_RESCUE_SIZE_BAND = (0.65, 1.35)  # accepted radius as a share of the median radius
+_RESCUE_EDGE_CONTRAST = 12.0  # edge strength in grey levels x pixels (see _snap_outline)
+# Set from the three hand-checked photos. Evidence is the mean of edge cover (share of the
+# outline with a strong edge) and lit face (share of it with the inside brighter than the
+# outside). The logs checked by hand scored 0.72-0.86; the strongest other leftover outline
+# that fits between logs scored 0.41. The cut-off sits between the two, with floors so one
+# very strong measure cannot carry a weak one. A small sample, so worth rechecking on new
+# photos (scripts/eval_rear_corrections.py).
+_RESCUE_MIN_EVIDENCE = 0.62
+_RESCUE_MIN_EDGE_COVER = 0.50
+_RESCUE_MIN_LIT_FACE = 0.45
+_RESCUE_MAX_FIT_RMS = 0.10  # outline deviation from the fitted circle, as a share of the radius
+# A missing log is surrounded by logs, so no direction around it may be open for more than this.
+# A log lying on the truck floor has stack logs only above it (about 250 degrees open); the
+# misses checked by hand had 58-90 degrees.
+_RESCUE_MAX_OPEN_SECTOR_DEG = 200.0
+_RESCUE_MAX_SHARE = 0.15  # never add more than this share of the logs already accepted
+_RESCUE_MAX_SEEDS = 60  # bounds the work on a busy photo (holes come first, then rejected circles)
+_RESCUE_STARTS = ((0.0, 0.0), (-0.45, 0.0), (0.45, 0.0), (0.0, -0.45), (0.0, 0.45))
+
+
+@dataclass
+class _Outline:
+    """A circle snapped onto the strongest consistent outline around a seed point."""
+
+    center_xy: tuple[float, float]
+    radius: float
+    edge_cover: float
+    lit_face: float
+    fit_rms: float
+
+    @property
+    def evidence(self) -> float:
+        return 0.5 * self.edge_cover + 0.5 * self.lit_face
+
+
+def _free_space_seeds(existing: list[_LogCandidate]) -> list[tuple[float, float]]:
+    """Centres of holes in the stack where a log-sized disc fits without touching a log.
+
+    The free radius at a point is the distance to the nearest accepted log's edge. Its local
+    maxima (with a few logs around them) are where a log could be missing.
+    """
+    centres = np.array([c.center_xy for c in existing], dtype=np.float64)
+    radii = np.array([0.5 * c.diameter_px for c in existing], dtype=np.float64)
+    med_r = float(np.median(radii))
+    lo = (centres - radii[:, None]).min(axis=0)
+    hi = (centres + radii[:, None]).max(axis=0)
+    # Cap the grid so a wide spread of circles cannot exhaust memory.
+    stride = max(4.0, 0.1 * med_r, math.sqrt(float(np.prod(hi - lo)) / 40000.0))
+    xs = np.arange(lo[0], hi[0] + stride, stride)
+    ys = np.arange(lo[1], hi[1] + stride, stride)
+    gx, gy = np.meshgrid(xs, ys)
+    points = np.stack([gx.ravel(), gy.ravel()], axis=1)
+    gap = np.hypot(points[:, None, 0] - centres[None, :, 0], points[:, None, 1] - centres[None, :, 1])
+    gap -= radii[None, :]
+    free = gap.min(axis=1).astype(np.float32).reshape(gx.shape)
+    neighbours = (gap < 1.8 * med_r).sum(axis=1).reshape(gx.shape)
+
+    is_peak = (free == cv2.dilate(free, np.ones((3, 3), np.uint8))) & (free >= 0.5 * med_r) & (neighbours >= 2)
+    iy, ix = np.nonzero(is_peak)
+    order = np.argsort(-free[iy, ix])
+    seeds: list[tuple[float, float]] = []
+    for k in order:
+        x, y = float(gx[iy[k], ix[k]]), float(gy[iy[k], ix[k]])
+        if all(math.hypot(x - sx, y - sy) > med_r for sx, sy in seeds):
+            seeds.append((x, y))
+    return seeds
+
+
+def _open_sector_deg(
+    cx: float, cy: float, radius: float, existing: list[_LogCandidate], med_d: float
+) -> float:
+    """Largest angle (degrees) around a circle in which no accepted log lies close by.
+
+    Only logs whose edge is within 0.6 median diameters of the circle count. A circle inside
+    the stack is closed in by logs on most sides; one on the floor or beyond the stack edge is
+    open to one side. With fewer than two logs close by the answer is 360.
+    """
+    directions = []
+    for other in existing:
+        dx, dy = other.center_xy[0] - cx, other.center_xy[1] - cy
+        if math.hypot(dx, dy) - radius - 0.5 * other.diameter_px <= 0.6 * med_d:
+            directions.append(math.atan2(dy, dx))
+    if len(directions) < 2:
+        return 360.0
+    directions.sort()
+    gaps = [b - a for a, b in zip(directions, directions[1:])]
+    gaps.append(directions[0] + 2.0 * math.pi - directions[-1])
+    return math.degrees(max(gaps))
+
+
+def _closed_radius_path(strength: np.ndarray, max_jump: int = 2, penalty: float = 0.15) -> np.ndarray:
+    """One radius index per angle that follows strong edges smoothly all the way round.
+
+    Dynamic programming over angles; the angles are tiled three times and the middle turn is
+    kept so the path closes on itself.
+    """
+    n_ang, n_rad = strength.shape
+    tiled = np.vstack([strength, strength, strength])
+    best = np.zeros_like(tiled)
+    prev = np.zeros(tiled.shape, dtype=np.int64)
+    best[0] = tiled[0]
+    columns = np.arange(n_rad)
+    jumps = np.arange(-max_jump, max_jump + 1)
+    costs = (penalty * np.abs(jumps))[:, None]
+    padded = np.full(n_rad + 2 * max_jump, -1e9)
+    for i in range(1, tiled.shape[0]):
+        padded[max_jump : max_jump + n_rad] = best[i - 1]
+        # options[k, c] = best score at the previous angle when the radius moved by jumps[k]
+        options = np.stack([padded[max_jump - j : max_jump - j + n_rad] for j in jumps]) - costs
+        choice = options.argmax(axis=0)
+        best[i] = tiled[i] + options[choice, columns]
+        prev[i] = columns - jumps[choice]
+    j = int(best[-1].argmax())
+    path = np.zeros(tiled.shape[0], dtype=np.int64)
+    for i in range(tiled.shape[0] - 1, -1, -1):
+        path[i] = j
+        j = int(prev[i, j])
+    return path[n_ang : 2 * n_ang]
+
+
+def _fit_circle(px: np.ndarray, py: np.ndarray) -> tuple[float, float, float]:
+    """Least-squares circle through points (Kasa fit)."""
+    design = np.c_[2.0 * px, 2.0 * py, np.ones_like(px)]
+    sol, *_ = np.linalg.lstsq(design, px**2 + py**2, rcond=None)
+    cx, cy = float(sol[0]), float(sol[1])
+    return cx, cy, math.sqrt(max(float(sol[2]) + cx * cx + cy * cy, 1e-9))
+
+
+def _snap_outline(
+    gray: np.ndarray,
+    cx: float,
+    cy: float,
+    radius: float,
+    sigma: float,
+    iterations: int = 2,
+) -> Optional[_Outline]:
+    """Snap a circle onto the strongest consistent outline around ``(cx, cy)``.
+
+    ``gray`` is a smoothed ``float32`` image. The outline is searched for between 0.7 and 1.3
+    times ``radius``. Edge strength is the brightness change across the outline in grey levels
+    times ``sigma`` (so it does not depend on the photo's resolution).
+    """
+    angles = np.linspace(0.0, 2.0 * math.pi, 72, endpoint=False)
+    cos_a, sin_a = np.cos(angles), np.sin(angles)
+
+    def sample(centre_x: float, centre_y: float, radii: np.ndarray) -> np.ndarray:
+        map_x = (centre_x + radii[None, :] * cos_a[:, None]).astype(np.float32)
+        map_y = (centre_y + radii[None, :] * sin_a[:, None]).astype(np.float32)
+        return cv2.remap(gray, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+    def edge_strength(centre_x: float, centre_y: float, lo: float, hi: float, step: float):
+        radii = np.linspace(lo, hi, max(8, int((hi - lo) / step)))
+        return radii, np.abs(np.gradient(sample(centre_x, centre_y, radii), step, axis=1)) * sigma
+
+    step_coarse = max(1.0, 0.0125 * radius)
+    for _ in range(iterations):
+        radii, strength = edge_strength(cx, cy, 0.7 * radius, 1.3 * radius, step_coarse)
+        found = radii[_closed_radius_path(strength)]
+        new_cx, new_cy, new_r = _fit_circle(cx + found * np.cos(angles), cy + found * np.sin(angles))
+        if not (0.5 * radius < new_r < 1.6 * radius):
+            return None
+        cx, cy, radius = new_cx, new_cy, new_r
+
+    radii, strength = edge_strength(cx, cy, 0.8 * radius, 1.2 * radius, max(0.75, 0.008 * radius))
+    path = _closed_radius_path(strength)
+    found = radii[path]
+    along = strength[np.arange(len(angles)), path]
+    deviation = found - radius
+
+    def brightness_at(offset: float) -> np.ndarray:
+        """Brightness at each angle, ``offset`` pixels in from (negative) or out from the outline."""
+        map_x = (cx + (found + offset) * cos_a).astype(np.float32).reshape(-1, 1)
+        map_y = (cy + (found + offset) * sin_a).astype(np.float32).reshape(-1, 1)
+        return cv2.remap(gray, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)[:, 0]
+
+    inside = brightness_at(-0.08 * radius)
+    outside = brightness_at(0.08 * radius)
+    return _Outline(
+        center_xy=(cx, cy),
+        radius=radius,
+        edge_cover=float(np.mean(along >= _RESCUE_EDGE_CONTRAST)),
+        lit_face=float(np.mean(inside - outside > 2.0)),
+        fit_rms=float(math.sqrt(float(np.mean(deviation**2))) / radius),
+    )
 
 
 def _sanitize_session_id(raw_id: str) -> str:
@@ -373,8 +566,13 @@ class RearAuditPipeline:
         scale: float,
         min_r_orig: float,
         max_r_orig: float,
+        raw_circles_out: Optional[list[tuple[float, float, float]]] = None,
     ) -> list[_LogCandidate]:
-        """Detect circular log end-faces inside the ROI via OpenCV HoughCircles."""
+        """Detect circular log end-faces inside the ROI via OpenCV HoughCircles.
+
+        ``raw_circles_out``, when given, receives every circle the finder proposed as
+        ``(cx, cy, radius)`` in photo pixels, before any filter, as seeds for the rescue pass.
+        """
         min_r_work = max(6, int(round(min_r_orig * scale)))
         max_r_work = max(min_r_work + 4, int(round(max_r_orig * scale)))
         min_dist = max(10, int(round(min_r_work * 1.6)))
@@ -396,6 +594,10 @@ class RearAuditPipeline:
         image_area_px = float(image_bgr.shape[0] * image_bgr.shape[1])
         results: list[_LogCandidate] = []
         for cx_w, cy_w, r_w in circles[0]:
+            if raw_circles_out is not None:
+                raw_circles_out.append(
+                    (ox + float(cx_w) / scale, oy + float(cy_w) / scale, float(r_w) / scale)
+                )
             support = self._ring_edge_support(dilated_edges, float(cx_w), float(cy_w), float(r_w))
             if support < 0.48:
                 continue
@@ -535,6 +737,7 @@ class RearAuditPipeline:
         min_r_orig, max_r_orig = self._compute_radius_bounds(
             (height, width), primary_candidates
         )
+        raw_circles: list[tuple[float, float, float]] = []
         hough_cands = self._detect_hough_candidates(
             image_bgr=image_bgr,
             roi_blurred=roi_blurred,
@@ -543,6 +746,7 @@ class RearAuditPipeline:
             scale=scale,
             min_r_orig=min_r_orig,
             max_r_orig=max_r_orig,
+            raw_circles_out=raw_circles,
         )
         contour_cands = self._detect_contour_candidates(
             image_bgr=image_bgr,
@@ -560,7 +764,111 @@ class RearAuditPipeline:
                 combined.append(cand)
 
         combined = self._augment_with_clahe_stack_pass(image_bgr, combined, scale)
-        return self._filter_oversized_edge_outliers(combined), True
+        combined = self._filter_oversized_edge_outliers(combined)
+        return self._rescue_missed_logs(image_bgr, combined, raw_circles), True
+
+    def _rescue_missed_logs(
+        self,
+        image_bgr: np.ndarray,
+        existing: list[_LogCandidate],
+        raw_circles: list[tuple[float, float, float]],
+    ) -> list[_LogCandidate]:
+        """Add logs with a faint outline that the circle finders rejected.
+
+        Only adds: every log already accepted stays exactly as it was. Seeds are the holes
+        left in the stack plus circles the finder proposed but rejected. Each seed is snapped
+        onto the outline around it (from several nearby starts) and kept only when the image
+        shows a log there, the same size as the others, that overlaps no accepted log.
+        """
+        if len(existing) < _RESCUE_MIN_EXISTING:
+            return existing
+
+        med_r = 0.5 * float(np.median([c.diameter_px for c in existing]))
+        if med_r <= 2.0:
+            return existing
+
+        seeds: list[tuple[float, float, float]] = [(x, y, 0.9 * med_r) for x, y in _free_space_seeds(existing)]
+        for x, y, r in raw_circles:
+            if all(math.hypot(x - c.center_xy[0], y - c.center_xy[1]) > 0.5 * med_r for c in existing):
+                seeds.append((x, y, max(r, 0.7 * med_r)))
+        med_d = 2.0 * med_r
+        kept_seeds: list[tuple[float, float, float]] = []
+        for seed in seeds:
+            if _open_sector_deg(seed[0], seed[1], seed[2], existing, med_d) > _RESCUE_MAX_OPEN_SECTOR_DEG:
+                continue  # on the floor or beyond the stack, not in a hole inside it
+            if all(math.hypot(seed[0] - o[0], seed[1] - o[1]) > 0.35 * med_r for o in kept_seeds):
+                kept_seeds.append(seed)
+                if len(kept_seeds) >= _RESCUE_MAX_SEEDS:
+                    break
+        if not kept_seeds:
+            return existing
+
+        # Work on the stack only, with local contrast evened out so dark logs show an outline.
+        height, width = image_bgr.shape[:2]
+        pad = int(round(1.2 * med_r))
+        x1 = max(0, int(min(c.center_xy[0] - 0.5 * c.diameter_px for c in existing)) - pad)
+        x2 = min(width, int(max(c.center_xy[0] + 0.5 * c.diameter_px for c in existing)) + pad)
+        y1 = max(0, int(min(c.center_xy[1] - 0.5 * c.diameter_px for c in existing)) - pad)
+        y2 = min(height, int(max(c.center_xy[1] + 0.5 * c.diameter_px for c in existing)) + pad)
+        if x2 - x1 < 16 or y2 - y1 < 16:
+            return existing
+        gray = cv2.cvtColor(image_bgr[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+        # Tiles about two log diameters wide: local enough for shadow, wide enough that a log
+        # and the gap around it are equalised together (so the result does not depend on the
+        # photo's resolution or on how tightly the stack was cropped).
+        tiles = (
+            max(2, int(round(gray.shape[1] / (2.2 * med_d)))),
+            max(2, int(round(gray.shape[0] / (2.2 * med_d)))),
+        )
+        gray = cv2.createCLAHE(clipLimit=2.2, tileGridSize=tiles).apply(gray)
+        sigma = max(1.5, 0.025 * med_r)
+        smooth = cv2.GaussianBlur(gray, (0, 0), sigma).astype(np.float32)
+
+        outlines: list[_Outline] = []
+        low, high = _RESCUE_SIZE_BAND
+        for sx, sy, sr in kept_seeds:
+            for dx, dy in _RESCUE_STARTS:
+                outline = _snap_outline(smooth, sx + dx * med_r - x1, sy + dy * med_r - y1, sr, sigma)
+                if outline is None or not (low * med_r <= outline.radius <= high * med_r):
+                    continue
+                if (
+                    outline.evidence >= _RESCUE_MIN_EVIDENCE
+                    and outline.edge_cover >= _RESCUE_MIN_EDGE_COVER
+                    and outline.lit_face >= _RESCUE_MIN_LIT_FACE
+                    and outline.fit_rms <= _RESCUE_MAX_FIT_RMS
+                    and _open_sector_deg(
+                        outline.center_xy[0] + x1, outline.center_xy[1] + y1, outline.radius, existing, med_d
+                    )
+                    <= _RESCUE_MAX_OPEN_SECTOR_DEG
+                ):
+                    outlines.append(outline)
+
+        image_area_px = float(height * width)
+        combined = list(existing)
+        added = 0
+        limit = max(2, int(_RESCUE_MAX_SHARE * len(existing)))
+        for outline in sorted(outlines, key=lambda o: o.evidence, reverse=True):
+            radius = outline.radius
+            cand = _LogCandidate(
+                center_xy=(outline.center_xy[0] + x1, outline.center_xy[1] + y1),
+                diameter_px=2.0 * radius,
+                circularity=0.90,
+                area_px=math.pi * radius * radius,
+                confidence=0.40,
+                method="rescue",
+                ring_support=outline.edge_cover,
+            )
+            if not self._passes_geometry_filter(cand.area_px, 1.0, image_area_px):
+                continue
+            if self._is_sky_like_patch(image_bgr, cand.center_xy[0], cand.center_xy[1], radius):
+                continue
+            if _is_overlapping_candidate(cand, combined):
+                continue
+            combined.append(cand)
+            added += 1
+            if added >= limit:
+                break
+        return combined
 
     def _augment_with_clahe_stack_pass(
         self,
@@ -937,7 +1245,8 @@ class RearAuditPipeline:
             f"Median: {median_diameter_px:.1f}px | "
             f"Thin (<{ratio:.2f}x): {thin_count} | "
             f"Det: P={method_counts['primary']} H={method_counts['hough']} "
-            f"C={method_counts['contour']} Pole={method_counts['floor_pole']}"
+            f"C={method_counts['contour']} R={method_counts['rescue']} "
+            f"Pole={method_counts['floor_pole']}"
         )
         if volume_cft is not None:
             banner_text += f" | Vol: {volume_cft:.1f} cft"
@@ -1188,7 +1497,7 @@ class RearAuditPipeline:
                 float(log_length_m),
             )
         logs: list[RearLogRecord] = []
-        method_counts = {"primary": 0, "hough": 0, "contour": 0, "floor_pole": 0}
+        method_counts = {"primary": 0, "hough": 0, "contour": 0, "rescue": 0, "floor_pole": 0}
         for log_id, (cand, flag) in enumerate(zip(ordered_candidates, flags), start=1):
             method_counts[cand.method] += 1
             on_floor = cand.method == "floor_pole"
