@@ -368,8 +368,9 @@ class RearAuditPipeline:
                 with OpenCV Hough/contour circle candidates.
             min_primary_detections: Minimum filtered primary detections required
                 to skip geometric fallback augmentation in ``zero_shot`` mode.
-            enable_floor_pole_detection: Whether to detect oblique thin poles on
-                the lower truck-bed floor below the stacked logs during audit.
+            enable_floor_pole_detection: Whether the pipeline may detect oblique thin
+                poles on the lower truck-bed floor below the stacked logs. They are
+                only detected and counted when ``rear_audit.count_floor_logs`` is on.
         """
         self.config = config
         self._detector = detector
@@ -965,7 +966,11 @@ class RearAuditPipeline:
         stack_candidates: list[_LogCandidate],
     ) -> list[_LogCandidate]:
         """Detect oblique thin poles on the lower truck-bed floor below the stacked logs."""
-        if not self.enable_floor_pole_detection or len(stack_candidates) < 3:
+        if (
+            not self.enable_floor_pole_detection
+            or not self.config.rear_audit.count_floor_logs
+            or len(stack_candidates) < 3
+        ):
             return []
 
         height, width = image_bgr.shape[:2]
@@ -1239,15 +1244,19 @@ class RearAuditPipeline:
         canvas = cv2.addWeighted(overlay, 0.78, canvas, 0.22, 0.0)
 
         ratio = self.config.rear_audit.thin_diameter_ratio
+        counting_floor = self.config.rear_audit.count_floor_logs
+        floor_part = (
+            f"(stack {len(logs) - method_counts['floor_pole']}, floor {method_counts['floor_pole']}) "
+            if counting_floor
+            else ""
+        )
         banner_text = (
-            f"Rear Audit [{session_id}] | Logs: {len(logs)} "
-            f"(stack {len(logs) - method_counts['floor_pole']}, "
-            f"floor {method_counts['floor_pole']}) | "
+            f"Rear Audit [{session_id}] | Logs: {len(logs)} {floor_part}| "
             f"Median: {median_diameter_px:.1f}px | "
             f"Thin (<{ratio:.2f}x): {thin_count} | "
             f"Det: P={method_counts['primary']} H={method_counts['hough']} "
-            f"C={method_counts['contour']} R={method_counts['rescue']} "
-            f"Pole={method_counts['floor_pole']}"
+            f"C={method_counts['contour']} R={method_counts['rescue']}"
+            + (f" Pole={method_counts['floor_pole']}" if counting_floor else "")
         )
         if volume_cft is not None:
             banner_text += f" | Vol: {volume_cft:.1f} cft"
@@ -1589,6 +1598,7 @@ class RearAuditPipeline:
                 "hybrid_fallback_used": fallback_used,
                 "stack_logs_count": len(stack_candidates),
                 "floor_poles_count": len(floor_poles_ordered),
+                "count_floor_logs": bool(rear_cfg.count_floor_logs),
                 "detection_method": {
                     **method_counts,
                     "total": len(logs),

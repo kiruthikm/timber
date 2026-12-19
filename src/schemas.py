@@ -151,6 +151,9 @@ class RearAuditConfig(BaseModel):
     max_area_ratio: float = Field(default=0.15, gt=0.0, le=1.0)
     thin_diameter_ratio: float = Field(default=0.75, gt=0.0, le=1.0)
     pixel_to_cm: Optional[float] = Field(default=None, gt=0.0)
+    # Logs lying on the truck floor in front of the stack are not part of the load being counted.
+    # Turn this on to detect them, count them and give them the median volume.
+    count_floor_logs: bool = False
     # One length for every log in the load. With pixel_to_cm it gives the quarter-girth cft.
     log_length_m: Optional[float] = Field(default=None, gt=0.0)
     # Side of the black square of a printed ArUco marker placed flat against the log ends.

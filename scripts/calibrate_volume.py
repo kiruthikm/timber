@@ -154,13 +154,19 @@ def read_tally_csv(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def raw_volume_from_record(record: dict[str, Any], cm_per_px: Optional[float] = None) -> tuple[float, int]:
-    """The system's volume for a saved count, with no correction, and its log count."""
+def raw_volume_from_record(
+    record: dict[str, Any], cm_per_px: Optional[float] = None, include_floor: bool = False
+) -> tuple[float, int]:
+    """The system's volume for a saved count, with no correction, and its log count.
+
+    Marks on the truck floor are left out unless ``include_floor``: they are not part of the
+    load a tape tally measures, and an older saved count may still hold them.
+    """
     from src.volume import estimate_load_volume
 
     scale = cm_per_px if cm_per_px is not None else record.get("cm_per_px")
     length = record.get("log_length_m")
-    marks = record.get("marks") or []
+    marks = [m for m in record.get("marks") or [] if include_floor or m.get("location") != "floor"]
     if not scale or not length or not marks:
         raise ValueError("the saved count has no scale or log length; give cm_per_px or save it with a scale")
     stack = [m["diameter_px"] for m in marks if m.get("location") == "stack" and m.get("diameter_px")]
@@ -196,7 +202,9 @@ def _run(rows: list[dict[str, Any]], config_path: Path, with_model: bool) -> lis
                     out["source"] = f"session {row['session']}"
                     path = outputs / "corrections" / f"{row['session']}.json"
                     record = json.loads(path.read_text(encoding="utf-8"))
-                    out["estimate_cft"], out["logs"] = raw_volume_from_record(record, row["cm_per_px"])
+                    out["estimate_cft"], out["logs"] = raw_volume_from_record(
+                        record, row["cm_per_px"], cfg.rear_audit.count_floor_logs
+                    )
                 else:
                     out["source"] = Path(row["photo"]).name
                     photo = Path(row["photo"])

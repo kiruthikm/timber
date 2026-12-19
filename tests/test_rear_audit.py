@@ -425,8 +425,8 @@ def test_rear_audit_overlap_wall_suppression_and_custom_mode(tmp_path: Path) -> 
     assert rep.total_count == 0
 
 
-def test_rear_audit_clahe_dark_log_and_floor_pole_detection(tmp_path: Path) -> None:
-    """CLAHE stack pass recovers dark corner logs and floor-pole detector isolates oblique bed poles."""
+def _stack_with_floor_poles_scene() -> tuple[np.ndarray, int, int, list]:
+    """A small stack with a shadowed log and two dark poles lying on the bright truck floor."""
     h, w = 480, 560
     img = np.full((h, w, 3), 25, dtype=np.uint8)
     # Bright truck-bed floor in lower region below 2-row stack (floor_ref ~ 190 -> dark_thr ~ 82)
@@ -448,12 +448,19 @@ def test_rear_audit_clahe_dark_log_and_floor_pole_detection(tmp_path: Path) -> N
     # 2 oblique dark poles on the floor (angle ~45 deg, width ~28px -> 0.37 * med_d)
     cv2.line(img, (120, 290), (200, 390), (38, 42, 46), 28)
     cv2.line(img, (290, 285), (370, 385), (38, 42, 46), 28)
+    return img, h, w, stack_specs
+
+
+def test_rear_audit_clahe_dark_log_and_floor_pole_detection(tmp_path: Path) -> None:
+    """CLAHE stack pass recovers dark corner logs and floor-pole detector isolates oblique bed poles."""
+    img, h, w, stack_specs = _stack_with_floor_poles_scene()
 
     img_path = tmp_path / "clahe_and_poles.jpg"
     assert cv2.imwrite(str(img_path), img)
 
     cfg = AppConfig()
     cfg.rear_audit.min_area_px = 400
+    cfg.rear_audit.count_floor_logs = True  # floor logs are only counted when asked for
     pipeline = RearAuditPipeline(
         config=cfg,
         detector=_MockRearDetector(DetectionOutput.empty(h, w)),  # type: ignore[arg-type]
@@ -486,6 +493,45 @@ def test_rear_audit_clahe_dark_log_and_floor_pole_detection(tmp_path: Path) -> N
 
 
 
+
+
+def test_floor_logs_are_not_counted_unless_asked_for(tmp_path: Path) -> None:
+    """Logs lying on the truck floor are not part of the load: by default they are not found or counted."""
+    img, h, w, _ = _stack_with_floor_poles_scene()
+    img_path = tmp_path / "no_floor.jpg"
+    assert cv2.imwrite(str(img_path), img)
+
+    cfg = AppConfig()
+    cfg.rear_audit.min_area_px = 400
+    cfg.rear_audit.pixel_to_cm = 0.5
+    cfg.rear_audit.log_length_m = 3.0
+    assert cfg.rear_audit.count_floor_logs is False  # the default
+    pipeline = RearAuditPipeline(
+        config=cfg,
+        detector=_MockRearDetector(DetectionOutput.empty(h, w)),  # type: ignore[arg-type]
+        enable_hybrid_fallback=True,
+    )
+    report = pipeline.audit_image(img_path, output_dir=tmp_path / "out", session_id="no_floor")
+
+    assert report.metadata["count_floor_logs"] is False
+    assert report.metadata["floor_poles_count"] == 0 and report.metadata["detection_method"]["floor_pole"] == 0
+    assert all(log.location == "stack" for log in report.logs)
+    assert report.total_count == report.metadata["stack_logs_count"] >= 5
+    # Every log is measured, so none is added to the volume at the median size.
+    assert report.metadata["volume"]["estimated_log_count"] == 0
+    expected = sum(quarter_girth_cft(log.diameter_px * 0.5, 3.0) for log in report.logs)
+    assert report.total_volume_cft == pytest.approx(expected, rel=1e-3)
+
+    cfg.rear_audit.count_floor_logs = True
+    counted = RearAuditPipeline(
+        config=cfg,
+        detector=_MockRearDetector(DetectionOutput.empty(h, w)),  # type: ignore[arg-type]
+        enable_hybrid_fallback=True,
+    ).audit_image(img_path, output_dir=tmp_path / "out", session_id="with_floor")
+    assert counted.metadata["count_floor_logs"] is True
+    assert counted.metadata["floor_poles_count"] == 2
+    assert counted.total_count == report.total_count + 2
+    assert counted.total_volume_cft > report.total_volume_cft  # the floor logs now add volume
 
 
 def test_looks_like_log_stack_flags_uneven_overlapping_circles() -> None:

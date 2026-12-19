@@ -285,8 +285,11 @@ function rearEditor(data, extraStats) {
   const floor = stat(0, "on the floor");
   const thin = stat(0, "thin (stack only)");
   const volumeStat = stat("–", "cft, whole vehicle");
+  // Logs lying on the truck floor are not counted unless the server is set to count them.
+  const withFloor = data.metadata.count_floor_logs !== false;
   const kind = el("select", {},
-    el("option", {value: "stack"}, "stack log"), el("option", {value: "floor"}, "floor log"),
+    el("option", {value: "stack"}, "stack log"),
+    ...(withFloor ? [el("option", {value: "floor"}, "floor log")] : []),
     el("option", {value: "measure"}, "measuring line (for the scale)"));
   const save = el("button", {type: "button", class: "primary"}, "Save checked count");
   const status = el("span", {});
@@ -556,7 +559,7 @@ function rearEditor(data, extraStats) {
 
   draw();
   return el("div", {},
-    el("div", {class: "stats"}, total, stack, floor, thin, volumeStat, ...extraStats),
+    el("div", {class: "stats"}, total, ...(withFloor ? [stack, floor] : []), thin, volumeStat, ...extraStats),
     el("p", {class: "hint"}, "Click a mark to remove it (click again to restore). Click a missed log to add it, "
       + "or drag from its centre to its edge to draw it to size."),
     el("div", {class: "card volume"},

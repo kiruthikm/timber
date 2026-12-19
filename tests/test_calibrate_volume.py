@@ -111,9 +111,14 @@ def test_a_saved_count_gives_its_raw_volume_without_the_correction() -> None:
         # The record may hold a corrected figure; the raw one is what gets fitted.
         "volume": {"total_cft": 999.0},
     }
+    # Logs on the truck floor are not part of the load a tape tally measures, so they are left out.
     total, logs = cv.raw_volume_from_record(record)
-    assert logs == 3
-    assert total == pytest.approx(estimate_load_volume([100.0, 200.0, None], 150.0, 0.1, 3.0).total_cft, rel=1e-6)
+    assert logs == 2
+    assert total == pytest.approx(estimate_load_volume([100.0, 200.0], 150.0, 0.1, 3.0).total_cft, rel=1e-6)
+    # Unless floor logs are being counted: then the floor log takes the median stack size.
+    with_floor, logs_with_floor = cv.raw_volume_from_record(record, include_floor=True)
+    assert logs_with_floor == 3
+    assert with_floor == pytest.approx(estimate_load_volume([100.0, 200.0, None], 150.0, 0.1, 3.0).total_cft, rel=1e-6)
     # A scale typed in the CSV replaces the record's.
     doubled, _ = cv.raw_volume_from_record(record, cm_per_px=0.2)
     assert doubled == pytest.approx(total * 4, rel=1e-3)
