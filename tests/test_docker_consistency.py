@@ -17,7 +17,7 @@ IMPORT_TO_PIP_PKG = {
     "yaml": "pyyaml",
 }
 
-LOCAL_MODULES = {"src", "detector", "geometry", "rear_audit", "schemas", "video_pipeline", "tag_reader"}
+LOCAL_MODULES = {"src", "detector", "geometry", "rear_audit", "schemas", "video_pipeline", "tag_reader", "calibrate_volume"}
 OPTIONAL_MODULES = {"rapidocr_onnxruntime", "pytesseract"}  # older OCR fallbacks
 
 
