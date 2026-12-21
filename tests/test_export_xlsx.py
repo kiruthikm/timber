@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import io
 import math
+import re
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import date
+from pathlib import Path
 
 import pytest
 
 from src.export_xlsx import (
+    CFT_PER_CBM,
     ESTIMATED_NOTE,
+    ICBM_DIVISOR,
+    JAS_DIVISOR,
     SheetLog,
     build_log_sheet,
     round_girth_cm,
@@ -182,3 +187,21 @@ def test_a_whole_truck_fits_on_one_sheet_in_order() -> None:
     assert cells["B208"][0] == 206 and cells["D208"][0] == round_girth_cm(diameters[-1])
     assert cells["G209"][1] == "SUM(G3:G208)"
     assert cells["G209"][0] == pytest.approx(sheet.total_cft)
+
+
+def test_the_table_on_the_page_uses_the_same_figures_as_the_sheet() -> None:
+    """The page shows the sheet as it will download, so its copy of the arithmetic must not drift."""
+    page = (Path(__file__).resolve().parent.parent / "src" / "static" / "index.html").read_text(encoding="utf-8")
+
+    def constant(name: str) -> float:
+        found = re.search(rf"const {name} = ([0-9.]+);", page)
+        assert found, f"the page has no {name}"
+        return float(found.group(1))
+
+    assert constant("SHEET_ICBM_DIVISOR") == ICBM_DIVISOR
+    assert constant("SHEET_JAS_DIVISOR") == JAS_DIVISOR
+    assert constant("SHEET_CFT_PER_CBM") == CFT_PER_CBM
+    assert f'SHEET_ESTIMATED_NOTE = "{ESTIMATED_NOTE}"' in page
+    # The girth is rounded the way round_girth_cm does it, and the headings are the sheet's own.
+    assert "Math.floor(Math.PI * item.cm + 0.5)" in page
+    assert '["SR NO", "LOG NO", "LEN", "GIRTH", "ICBM", "JAS CBM", "CFT"]' in page

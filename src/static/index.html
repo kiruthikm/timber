@@ -57,6 +57,20 @@
   .log-table th { position:sticky; top:0; background:var(--card); }
   .log-table td.num { text-align:right; font-variant-numeric:tabular-nums; }
   .log-table tr.total td { font-weight:600; }
+  /* The preview of the Excel tally sheet: the sheet's own look (Times, boxed cells, bold headings). */
+  .log-table table.sheet { border-collapse:separate; border-spacing:0; width:auto; min-width:100%;
+    font:14px "Times New Roman",Times,serif; }
+  .log-table table.sheet td, .log-table table.sheet th { text-align:center; padding:3px 12px; white-space:nowrap;
+    font-variant-numeric:tabular-nums; border:0; border-right:1px solid #444; border-bottom:1px solid #444; }
+  .log-table table.sheet td:first-child, .log-table table.sheet th:first-child { border-left:1px solid #444; }
+  .log-table table.sheet th { background:#fff; font-weight:700; border-top:1px solid #444; border-bottom:3px double #444; }
+  .log-table table.sheet td.logno { font-weight:700; }
+  .log-table table.sheet td.note { text-align:left; }
+  .log-table table.sheet tr.title td { text-align:left; font-weight:700; padding-left:2px; border:0; }
+  .log-table table.sheet tr.total td { position:sticky; bottom:0; background:#fff; border:0; }
+  .log-table table.sheet tr.total td.sum { font:700 14px Calibri,"Segoe UI",sans-serif; border-top:1px solid #444;
+    border-bottom:3px double #444; }
+  .sheet-factor { text-align:right; font:700 14px "Times New Roman",Times,serif; margin-top:8px; }
   .export { margin-top:8px; }
   .export input { font:inherit; padding:6px 8px; border:1px solid var(--line); border-radius:6px; min-width:0; }
   .export input[type=text] { flex:1 1 150px; }
@@ -388,6 +402,24 @@ function rearEditor(data, extraStats, onSaved) {
   const CFT_PER_M3 = 35.3146667;
   const FT_PER_M = 3.280839895;
   const quarterGirthCft = (cm, metres) => (Math.PI * cm / 100 / 4) ** 2 * metres * CFT_PER_M3;
+  // The tally sheet's own arithmetic (src/export_xlsx.py), so the table below shows what the sheet will
+  // hold: girth = pi x diameter rounded to the whole cm, ICBM = girth^2 x length / 160000 (x the
+  // correction factor), JAS CBM = ICBM / 0.7854, CFT = ICBM x 35.315. Its total differs a little from
+  // the page's own, which works from the unrounded diameters.
+  const SHEET_ICBM_DIVISOR = 160000;
+  const SHEET_JAS_DIVISOR = 0.7854;
+  const SHEET_CFT_PER_CBM = 35.315;
+  const SHEET_ESTIMATED_NOTE = "median size, not measured";
+  function sheetFigures(v) {
+    const scale = Math.abs(factor - 1) > 1e-9 ? factor : 1;
+    const rows = v.items.map((item) => {
+      const girth = Math.floor(Math.PI * item.cm + 0.5);
+      const icbm = girth * girth * v.metres / SHEET_ICBM_DIVISOR * scale;
+      return {girth, icbm, jas: icbm / SHEET_JAS_DIVISOR, cft: icbm * SHEET_CFT_PER_CBM, estimated: item.estimated};
+    });
+    const sum = (key) => rows.reduce((all, row) => all + row[key], 0);
+    return {rows, scale, icbm: sum("icbm"), jas: sum("jas"), cft: sum("cft")};
+  }
   const lengthInput = el("input", {type: "number", min: "0", step: "0.1"});
   const unit = el("select", {}, el("option", {value: "ft"}, "ft"), el("option", {value: "m"}, "m"));
   const scaleMode = el("select", {});
@@ -443,7 +475,7 @@ function rearEditor(data, extraStats, onSaved) {
     return {metres, cmPerPx, median, totalCft, estimated, estimatedCount, items};
   }
 
-  const tableSummary = el("summary", {}, "Volume of each log");
+  const tableSummary = el("summary", {}, "Tally sheet");
   const logTable = el("div", {class: "log-table"});
 
   // The table as an Excel tally sheet. The server works out each girth (pi x diameter) and rounds it
@@ -458,30 +490,62 @@ function rearEditor(data, extraStats, onSaved) {
     .map((part) => String(part).padStart(2, "0")).join("-");
   try { partyInput.value = localStorage.getItem("timber.party") || ""; }
   catch (error) { /* optional convenience only */ }
+  // What the sheet's top row will say, as the sheet writes it (see src/export_xlsx.py).
+  const sheetParty = () => partyInput.value.replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, 40);
+  const sheetVehicle = () => vehicleInput.value.replace(/[^A-Za-z0-9]/g, "").toUpperCase().slice(0, 20);
+  const sheetDate = () => {
+    const [year, month, day] = dateInput.value.split("-");
+    return day ? `${day}.${month}.${year}` : "";
+  };
+  const todayText = [now.getDate(), now.getMonth() + 1].map((part) => String(part).padStart(2, "0"))
+    .concat(String(now.getFullYear())).join(".");
   const exportBox = el("div", {},
     el("div", {class: "row export"}, partyInput, vehicleInput, dateInput, excelButton),
-    el("p", {class: "hint"}, "The sheet gives each log's girth (π × diameter) rounded to the whole cm, as a tape "
-      + "reads it, and works the volumes out from that girth. Its total can therefore differ a little from the total above."),
+    el("p", {class: "hint"}, "This is how the Excel sheet will look. Each log's girth (π × diameter) is rounded to "
+      + "the whole cm, as a tape reads it, and the volumes are worked out from that girth, so the sheet's total can "
+      + "differ a little from the vehicle total above."),
     excelStatus);
   const tableBox = el("details", {class: "card", open: ""}, tableSummary, exportBox, logTable);
   tableBox.hidden = true;
 
+  // The table is the sheet as it will download: the same columns, rounded girths, volumes and totals.
+  let lastVolume = null;
   function renderTable(v) {
+    lastVolume = v;
     tableBox.hidden = !v;
     if (!v) return;
-    tableSummary.textContent = `Volume of each log · vehicle total ${v.totalCft.toFixed(1)} cft`;
-    const head = el("tr", {}, ...["#", "Where", "Diameter (cm)", "Volume (cft)", "Basis"].map((name) => el("th", {}, name)));
-    const rows = v.items.map((item, index) => el("tr", {},
+    const sheet = sheetFigures(v);
+    const withNote = sheet.rows.some((row) => row.estimated);
+    const columns = withNote ? 8 : 7;
+    tableSummary.textContent = `Tally sheet · ${v.items.length} logs · ${sheet.cft.toFixed(1)} cft`;
+    // Row 1 of the sheet: party over the first columns, truck over GIRTH, date over CFT.
+    const title = el("tr", {class: "title"},
+      el("td", {colspan: "3"}, sheetParty()),
+      el("td", {colspan: "2"}, sheetVehicle()),
+      el("td", {colspan: String(columns - 5)}, sheetDate() || todayText));
+    const head = el("tr", {}, ...["SR NO", "LOG NO", "LEN", "GIRTH", "ICBM", "JAS CBM", "CFT"]
+      .concat(withNote ? ["NOTE"] : []).map((name) => el("th", {}, name)));
+    const rows = sheet.rows.map((row, index) => el("tr", {},
       el("td", {}, String(index + 1)),
-      el("td", {}, item.mark.location),
-      el("td", {class: "num"}, item.cm.toFixed(1)),
-      el("td", {class: "num"}, item.cft.toFixed(2)),
-      el("td", {}, item.estimated ? "median size (draw its end to measure it)"
-        : item.mark.added ? "drawn by you" : "measured")));
+      el("td", {class: "logno"}, String(index + 1)),
+      el("td", {}, v.metres.toFixed(2)),
+      el("td", {}, String(row.girth)),
+      el("td", {}, row.icbm.toFixed(3)),
+      el("td", {}, row.jas.toFixed(3)),
+      el("td", {}, row.cft.toFixed(2)),
+      ...(withNote ? [el("td", {class: "note"}, row.estimated ? SHEET_ESTIMATED_NOTE : "")] : [])));
     const foot = el("tr", {class: "total"},
-      el("td", {colspan: "3"}, `Vehicle total · ${v.items.length} logs · ${v.metres.toFixed(2)} m each`),
-      el("td", {class: "num"}, v.totalCft.toFixed(2)), el("td", {}));
-    logTable.replaceChildren(el("table", {}, el("thead", {}, head), el("tbody", {}, ...rows, foot)));
+      el("td", {colspan: "4"}),
+      el("td", {class: "sum"}, sheet.icbm.toFixed(3)),
+      el("td", {class: "sum"}, sheet.jas.toFixed(3)),
+      el("td", {class: "sum"}, sheet.cft.toFixed(2)),
+      ...(withNote ? [el("td")] : []));
+    logTable.replaceChildren(
+      ...(sheet.scale !== 1 ? [el("div", {class: "sheet-factor"}, `FACTOR ${sheet.scale.toFixed(3)}`)] : []),
+      el("table", {class: "sheet"}, el("thead", {}, title, head), el("tbody", {}, ...rows, foot)));
+  }
+  for (const box of [partyInput, vehicleInput, dateInput]) {
+    box.addEventListener("input", () => renderTable(lastVolume));
   }
 
   function updateVolume(kept) {
@@ -638,7 +702,6 @@ function rearEditor(data, extraStats, onSaved) {
     excelButton.disabled = true;
     excelStatus.textContent = "Making the sheet…";
     try {
-      const [year, month, day] = dateInput.value.split("-");
       const response = await fetch("/export/rear-xlsx", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
@@ -647,7 +710,7 @@ function rearEditor(data, extraStats, onSaved) {
           log_length_m: v.metres,
           vehicle: vehicleInput.value,
           party: partyInput.value,
-          date: day ? `${day}.${month}.${year}` : "",
+          date: sheetDate(),
         }),
       });
       if (!response.ok) {
