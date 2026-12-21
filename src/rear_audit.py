@@ -210,6 +210,22 @@ _REFINE_MAX_FIT_RMS = 0.08  # a clear rim is round; a rim that is not leaves the
 _REFINE_RADIUS_BAND = (0.75, 1.30)  # snapped radius as a share of the finder's radius
 _REFINE_MAX_SHIFT = 0.25  # how far the centre may move, as a share of the diameter
 
+# --- Settling pass: finish what one snap could not ---------------------------------------------
+# One snap looks only between 0.7 and 1.3 times the circle's radius, so a finder circle drawn on a
+# ring well inside the log (or on a neighbour's rim) stops on the first ring it meets, part of the
+# way to the log's own rim. On the three sample photos that left 3 of 144 readings 13-23% off
+# the same log in the other photos. Snapping again from where the circle landed, until it stops
+# moving, reaches the rim. It runs after the rescue, so it moves circles but can never change
+# which logs are counted: the rescue judges holes by the neighbours' sizes, and changing them
+# earlier lost the dark log behind the floor logs in one photo and added a false one in another.
+# Starting the snap from several sizes and keeping the most complete ring was tried and was
+# worse (it sometimes kept a neighbour's rim), so each circle is only followed from where it is.
+_SETTLE_RADIUS_BAND = (0.7, 1.6)  # settled radius as a share of the radius the pass started with
+_SETTLE_MAX_ROUNDS = 4  # snaps in a row for one circle
+_SETTLE_STILL = 0.02  # a snap that moves the radius less than this share has settled
+_SETTLE_MAX_SHIFT = 0.35  # how far the centre may move in one sweep, as a share of the new diameter
+_SETTLE_SWEEPS = 2  # a second sweep lets a circle grow once a neighbour has shrunk out of its way
+
 
 @dataclass
 class _Outline:
@@ -496,6 +512,7 @@ class RearAuditPipeline:
         self.enable_floor_pole_detection = enable_floor_pole_detection
         self.model_skipped = False  # set when the model could not run on the last image
         self.circles_refined = 0  # circles whose size was refined on the last image
+        self.circles_settled = 0  # circles the settling pass moved on the last image
 
     @property
     def detector(self) -> TimberDetector:
@@ -886,7 +903,83 @@ class RearAuditPipeline:
         combined = self._augment_with_clahe_stack_pass(image_bgr, combined, scale)
         combined = self._filter_oversized_edge_outliers(combined)
         combined = self._refine_circle_sizes(image_bgr, combined)
-        return self._rescue_missed_logs(image_bgr, combined, raw_circles), True
+        combined = self._rescue_missed_logs(image_bgr, combined, raw_circles)
+        return self._settle_circle_sizes(image_bgr, combined), True
+
+    def _settle_circle_sizes(
+        self,
+        image_bgr: np.ndarray,
+        candidates: list[_LogCandidate],
+    ) -> list[_LogCandidate]:
+        """Snap each finder circle again and again until it stops moving, so it reaches the log's rim.
+
+        Only the centre and diameter of a circle can change, and the list keeps its logs and
+        its order, so the count is never affected. A new circle is kept only under the rules of
+        the refinement (a clear, round outline) and when it stays within 0.7-1.6 times the size
+        the pass started with, close to where the circle was, and clear of its neighbours.
+        """
+        self.circles_settled = 0
+        if len(candidates) < _REFINE_MIN_EXISTING:
+            return candidates
+        med_r = 0.5 * float(np.median([c.diameter_px for c in candidates]))
+        if med_r <= 2.0:
+            return candidates
+        prepared = _prepare_snap_image(image_bgr, candidates, med_r)
+        if prepared is None:
+            return candidates
+        smooth, sigma, x1, y1 = prepared
+
+        settled = list(candidates)
+        start_radius = [0.5 * c.diameter_px for c in candidates]
+        low, high = _SETTLE_RADIUS_BAND
+        moved_any: set[int] = set()
+        for _ in range(_SETTLE_SWEEPS):
+            changed = False
+            for index, cand in enumerate(settled):
+                if cand.method not in _REFINE_METHODS:
+                    continue
+                cx, cy, radius = cand.center_xy[0] - x1, cand.center_xy[1] - y1, 0.5 * cand.diameter_px
+                outline: Optional[_Outline] = None
+                for _round in range(_SETTLE_MAX_ROUNDS):
+                    found = _snap_outline(smooth, cx, cy, radius, sigma)
+                    if found is None:
+                        break
+                    outline = found
+                    still = abs(found.radius - radius) < _SETTLE_STILL * radius
+                    (cx, cy), radius = found.center_xy, found.radius
+                    if still:
+                        break
+                if (
+                    outline is None
+                    or not (low * start_radius[index] <= outline.radius <= high * start_radius[index])
+                    or outline.edge_cover < _REFINE_MIN_EDGE_COVER
+                    or outline.fit_rms > _REFINE_MAX_FIT_RMS
+                ):
+                    continue
+                new_centre = (outline.center_xy[0] + x1, outline.center_xy[1] + y1)
+                shift = math.hypot(new_centre[0] - cand.center_xy[0], new_centre[1] - cand.center_xy[1])
+                if shift > _SETTLE_MAX_SHIFT * 2.0 * outline.radius:
+                    continue
+                if (
+                    abs(outline.radius - 0.5 * cand.diameter_px) < _SETTLE_STILL * outline.radius
+                    and shift < 0.01 * cand.diameter_px
+                ):
+                    continue  # already on this rim
+                moved = replace(
+                    cand,
+                    center_xy=new_centre,
+                    diameter_px=2.0 * outline.radius,
+                    area_px=math.pi * outline.radius**2,
+                )
+                if _is_overlapping_candidate(moved, [o for k, o in enumerate(settled) if k != index]):
+                    continue
+                settled[index] = moved
+                moved_any.add(index)
+                changed = True
+            if not changed:
+                break
+        self.circles_settled = len(moved_any)
+        return settled
 
     def _refine_circle_sizes(
         self,
@@ -1466,6 +1559,7 @@ class RearAuditPipeline:
         height, width = image_bgr.shape[:2]
         self.model_skipped = False
         self.circles_refined = 0
+        self.circles_settled = 0
         try:
             detections = self.detector.segment_rear_logs(image_bgr)
         except Exception as exc:
@@ -1757,6 +1851,7 @@ class RearAuditPipeline:
                 "model_mode": self.config.model.mode,
                 "model_skipped": self.model_skipped,
                 "circles_refined": self.circles_refined,
+                "circles_settled": self.circles_settled,
                 "looks_like_stack": looks_like_stack,
                 "stack_rejected": stack_rejected,
                 # What to fix if the photo should be taken again (blur, dark, cut off, no board).

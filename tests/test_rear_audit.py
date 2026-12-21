@@ -328,6 +328,101 @@ def test_refine_does_not_push_a_circle_into_its_neighbour() -> None:
     assert all(r is not d for r, d in zip(refined[2:], drawn[2:]))  # the other logs are refined
 
 
+def _log_with_a_ring_inside(radius: float = 57.0) -> tuple[np.ndarray, list[_LogCandidate]]:
+    """The grid scene with a strong ring well inside the first log, which a finder can stop on."""
+    image, logs = _grid_scene(missing_log=True)
+    cv2.circle(image, (160, 160), int(radius), (40, 45, 50), 3, cv2.LINE_AA)
+    return cv2.GaussianBlur(image, (0, 0), 1.0), logs
+
+
+def _drawn_small(logs: list[_LogCandidate], diameter: float = 90.0) -> list[_LogCandidate]:
+    """The first log drawn on the ring inside it, 90 px across instead of 140; the others as they are."""
+    small = replace(logs[0], diameter_px=diameter, area_px=math.pi * (diameter / 2) ** 2)
+    return [small] + logs[1:]
+
+
+def test_settle_carries_a_circle_stuck_on_a_ring_inside_the_log_out_to_the_rim() -> None:
+    """One snap stops short of the rim (it only looks 30% out); snapping again until still reaches it."""
+    image, logs = _log_with_a_ring_inside()
+    drawn = _drawn_small(logs)
+
+    once = _rescue_pipeline()._refine_circle_sizes(image, list(drawn))
+    pipeline = _rescue_pipeline()
+    settled = pipeline._settle_circle_sizes(image, list(drawn))
+
+    assert once[0].diameter_px < 110.0  # a single snap leaves it on the inner ring
+    assert settled[0].diameter_px == pytest.approx(140.0, rel=0.04)
+    assert math.hypot(settled[0].center_xy[0] - 160.0, settled[0].center_xy[1] - 160.0) < 5.0
+    assert settled[0].area_px == pytest.approx(math.pi * (settled[0].diameter_px / 2) ** 2)
+    assert pipeline.circles_settled == 1
+    assert all(a is b for a, b in zip(settled[1:], drawn[1:]))  # the logs that were right are not touched
+
+
+def test_settle_leaves_circles_that_are_already_on_their_rim() -> None:
+    """Correct circles come back as the very same objects, and nothing is reported as moved."""
+    image, logs = _grid_scene(missing_log=True)
+    pipeline = _rescue_pipeline()
+    settled = pipeline._settle_circle_sizes(image, list(logs))
+
+    assert pipeline.circles_settled == 0
+    assert all(a is b for a, b in zip(settled, logs))
+
+
+def test_settle_never_changes_which_logs_there_are() -> None:
+    """Whatever it moves, the list keeps the same logs in the same order with the same methods."""
+    image, logs = _log_with_a_ring_inside()
+    drawn = _drawn_small(_off_size(logs, scale=1.1, shift=6.0))
+    settled = _rescue_pipeline()._settle_circle_sizes(image, list(drawn))
+
+    assert len(settled) == len(drawn)
+    assert [c.method for c in settled] == [c.method for c in drawn]
+    assert all(math.hypot(a.center_xy[0] - b.center_xy[0], a.center_xy[1] - b.center_xy[1]) < 40.0 for a, b in zip(settled, drawn))
+
+
+def test_settle_keeps_a_circle_where_there_is_no_clear_outline() -> None:
+    """On an even grey photo there is no rim to follow, so the circles stay as they were."""
+    _, logs = _grid_scene(missing_log=True)
+    blank = np.full((700, 700, 3), 90, dtype=np.uint8)
+    drawn = _drawn_small(logs)
+    pipeline = _rescue_pipeline()
+    settled = pipeline._settle_circle_sizes(blank, list(drawn))
+
+    assert pipeline.circles_settled == 0
+    assert all(a is b for a, b in zip(settled, drawn))
+
+
+def test_settle_leaves_model_masks_and_floor_poles_alone() -> None:
+    """Only circles from the shape finders are followed; a model mask or a floor pole keeps its size."""
+    image, logs = _log_with_a_ring_inside()
+    small = _drawn_small(logs)
+    mixed = [replace(small[0], method="primary"), replace(small[1], method="floor_pole")] + small[2:]
+    settled = _rescue_pipeline()._settle_circle_sizes(image, list(mixed))
+
+    assert settled[0] is mixed[0] and settled[1] is mixed[1]
+
+
+def test_settle_does_not_push_a_circle_into_its_neighbour() -> None:
+    """A move that would overlap the next circle is dropped, as in the refinement."""
+    image, logs = _grid_scene(missing_log=True)
+    twin = replace(logs[0], center_xy=(logs[0].center_xy[0] + 6.0, logs[0].center_xy[1]))
+    drawn = [logs[0], twin] + logs[1:]
+    settled = _rescue_pipeline()._settle_circle_sizes(image, list(drawn))
+
+    assert settled[0] is drawn[0] and settled[1] is drawn[1]
+
+
+def test_settle_does_not_run_away_from_the_size_it_started_with(monkeypatch) -> None:
+    """The settled circle must stay within the allowed share of its starting size, however far the rim is."""
+    image, logs = _log_with_a_ring_inside()
+    drawn = _drawn_small(logs)  # 90 px; the rim is 140 px, 1.56 times as far out
+
+    monkeypatch.setattr("src.rear_audit._SETTLE_RADIUS_BAND", (0.7, 1.3))
+    pipeline = _rescue_pipeline()
+    settled = pipeline._settle_circle_sizes(image, list(drawn))
+
+    assert settled[0] is drawn[0] and pipeline.circles_settled == 0  # the rim is beyond the limit, so it stays
+
+
 def test_prepare_snap_image_covers_the_stack_with_an_offset() -> None:
     """The image handed to the snapping is a crop of the stack; the offsets say where it sits."""
     image, logs = _grid_scene(missing_log=True)
@@ -445,6 +540,7 @@ def test_rear_audit_hybrid_fallback_detects_circles_when_primary_empty(tmp_path:
     assert report.metadata["hybrid_fallback_used"] is True
     assert report.total_count >= 3
     assert report.metadata["detection_method"]["primary"] == 0
+    assert report.metadata["circles_settled"] >= 0  # the settling pass reports how many circles it moved
     assert (
         report.metadata["detection_method"]["hough"]
         + report.metadata["detection_method"]["contour"]
