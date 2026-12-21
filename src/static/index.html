@@ -57,6 +57,9 @@
   .log-table th { position:sticky; top:0; background:var(--card); }
   .log-table td.num { text-align:right; font-variant-numeric:tabular-nums; }
   .log-table tr.total td { font-weight:600; }
+  .export { margin-top:8px; }
+  .export input { font:inherit; padding:6px 8px; border:1px solid var(--line); border-radius:6px; min-width:0; }
+  .export input[type=text] { flex:1 1 150px; }
   .volume label { color:var(--muted); font-size:13px; }
   .chip { display:inline-block; padding:2px 10px; border-radius:10px; font-size:12px; background:#ecebe6; color:var(--muted); }
   .chip.ok { background:#d9f2e0; color:#1b6b34; }
@@ -81,7 +84,7 @@
   @media (max-width:600px) {
     header { padding:12px 16px; flex-wrap:wrap; }
     main { padding:14px 10px 40px; }
-    button, select, input[type=text], input[type=number] { min-height:44px; font-size:16px; }
+    button, select, input[type=text], input[type=number], input[type=date] { min-height:44px; font-size:16px; }
     nav button { flex:1 1 45%; }
     /* On a phone each set is a card, with its cells stacked and labelled. */
     table.sets, table.sets tbody, table.sets tr, table.sets td { display:block; width:100%; }
@@ -442,7 +445,25 @@ function rearEditor(data, extraStats, onSaved) {
 
   const tableSummary = el("summary", {}, "Volume of each log");
   const logTable = el("div", {class: "log-table"});
-  const tableBox = el("details", {class: "card", open: ""}, tableSummary, logTable);
+
+  // The table as an Excel tally sheet. The server works out each girth (pi x diameter) and rounds it
+  // to the whole cm, then the sheet's own formulas give the volumes from that rounded girth.
+  const partyInput = el("input", {type: "text", maxlength: "40", placeholder: "Party (optional)"});
+  const vehicleInput = el("input", {type: "text", maxlength: "40", placeholder: "Vehicle no., e.g. TN69BU8041"});
+  const dateInput = el("input", {type: "date"});
+  const excelButton = el("button", {type: "button", class: "primary"}, "Download Excel");
+  const excelStatus = el("p", {class: "hint"});
+  const now = new Date();
+  dateInput.value = [now.getFullYear(), now.getMonth() + 1, now.getDate()]
+    .map((part) => String(part).padStart(2, "0")).join("-");
+  try { partyInput.value = localStorage.getItem("timber.party") || ""; }
+  catch (error) { /* optional convenience only */ }
+  const exportBox = el("div", {},
+    el("div", {class: "row export"}, partyInput, vehicleInput, dateInput, excelButton),
+    el("p", {class: "hint"}, "The sheet gives each log's girth (π × diameter) rounded to the whole cm, as a tape "
+      + "reads it, and works the volumes out from that girth. Its total can therefore differ a little from the total above."),
+    excelStatus);
+  const tableBox = el("details", {class: "card", open: ""}, tableSummary, exportBox, logTable);
   tableBox.hidden = true;
 
   function renderTable(v) {
@@ -609,6 +630,45 @@ function rearEditor(data, extraStats, onSaved) {
       click(point);
     }
     changed();
+  });
+
+  excelButton.addEventListener("click", async () => {
+    const v = volumeNow(marks.filter((mark) => !mark.removed));
+    if (!v) return;
+    excelButton.disabled = true;
+    excelStatus.textContent = "Making the sheet…";
+    try {
+      const [year, month, day] = dateInput.value.split("-");
+      const response = await fetch("/export/rear-xlsx", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          logs: v.items.map((item) => ({diameter_cm: item.cm, estimated: item.estimated})),
+          log_length_m: v.metres,
+          vehicle: vehicleInput.value,
+          party: partyInput.value,
+          date: day ? `${day}.${month}.${year}` : "",
+        }),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        throw new Error(body && typeof body.detail === "string" ? body.detail : `Request failed (${response.status})`);
+      }
+      const name = (/filename="([^"]+)"/.exec(response.headers.get("Content-Disposition") || "") || [])[1] || "logs.xlsx";
+      const link = el("a", {href: URL.createObjectURL(await response.blob()), download: name});
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+      try { localStorage.setItem("timber.party", partyInput.value); }
+      catch (error) { /* optional convenience only */ }
+      excelStatus.textContent = `Saved ${name} · ${v.items.length} logs · `
+        + `${response.headers.get("X-Total-Cft")} cft with each girth rounded to the whole cm`;
+    } catch (error) {
+      excelStatus.textContent = `Could not make the sheet: ${error.message}`;
+    } finally {
+      excelButton.disabled = false;
+    }
   });
 
   save.addEventListener("click", async () => {

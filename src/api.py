@@ -28,6 +28,7 @@ from src.detector import (
     is_disk_full,
     is_out_of_memory,
 )
+from src.export_xlsx import XLSX_MEDIA_TYPE, SheetLog, build_log_sheet
 from src.live import LiveSession
 from src.load_matching import refresh_load_matches
 from src.loads import (
@@ -95,6 +96,23 @@ class SetPhotoRequest(BaseModel):
     """A rear-photo session to use as the photo of a set."""
 
     session_id: str = Field(..., pattern=r"^[A-Za-z0-9_.-]+$")
+
+
+class ExportLog(BaseModel):
+    """One log of the page's table: its end diameter, and whether that size is only a guess."""
+
+    diameter_cm: float = Field(..., ge=1.0, le=300.0)
+    estimated: bool = False
+
+
+class RearExportRequest(BaseModel):
+    """The logs the page shows, in its order, to be written as an Excel tally sheet."""
+
+    logs: list[ExportLog] = Field(..., min_length=1, max_length=2000)
+    log_length_m: float = Field(..., gt=0.0, le=30.0)
+    vehicle: str = Field(default="", max_length=40)
+    party: str = Field(default="", max_length=40)
+    date: str = Field(default="", max_length=20)
 
 
 def _require_stream_url(raw_url: str) -> str:
@@ -620,6 +638,27 @@ def create_app(
         for load_id in dict.fromkeys(lid for lid, _ in updated):
             refresh_matches(load_id)  # the checked logs may match the earlier photo differently
         return result
+
+    @fastapi_app.post("/export/rear-xlsx")
+    def export_rear_xlsx(request: RearExportRequest) -> Response:
+        """The logs on the page as an Excel tally sheet, with each girth rounded to the whole cm."""
+        cfg = get_config(fastapi_app)
+        sheet = build_log_sheet(
+            [SheetLog(log.diameter_cm, log.estimated) for log in request.logs],
+            request.log_length_m,
+            vehicle=request.vehicle,
+            party=request.party,
+            date_text=request.date,
+            factor=cfg.rear_audit.volume_correction_factor,
+        )
+        return Response(
+            content=sheet.content,
+            media_type=XLSX_MEDIA_TYPE,
+            headers={
+                "Content-Disposition": f'attachment; filename="{sheet.filename}"',
+                "X-Total-Cft": f"{sheet.total_cft:.2f}",
+            },
+        )
 
     @fastapi_app.post("/loads")
     def create_load(request: LoadCreateRequest) -> dict[str, Any]:

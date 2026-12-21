@@ -16,3 +16,6 @@ onnxruntime>=1.19.0
 ftfy>=6.0.0
 regex>=2024.0.0
 clip @ git+https://github.com/ultralytics/CLIP.git
+
+# Excel tally sheet export (src/export_xlsx.py)
+xlsxwriter>=3.2.0

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import re
 import time
+import zipfile
 from pathlib import Path
 
 import cv2
@@ -874,3 +876,71 @@ def test_load_requests_fail_clearly_for_unknown_loads_sets_and_bad_input(tmp_pat
             bad = client.post(f"/analyze/rear-image?session_id=refused{query}", files=photo)
             assert bad.status_code in (400, 404), query
         assert not (tmp_path / "outputs" / "reports" / "refused_rear_report.json").exists()
+
+
+# --- Excel tally sheet of the logs on the page ------------------------------------------------
+
+
+def _sheet_total_cft(content: bytes) -> float:
+    """The CFT total stored in a downloaded sheet: the SUM cell under the last log."""
+    with zipfile.ZipFile(io.BytesIO(content)) as book:
+        xml = book.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    found = re.search(r"<f>SUM\(G3:G\d+\)</f><v>([^<]+)</v>", xml)
+    assert found, "the sheet has no CFT total"
+    return float(found.group(1))
+
+
+def _export_body(**changes) -> dict:
+    body = {
+        "logs": [{"diameter_cm": 27.4}, {"diameter_cm": 31.9, "estimated": True}],
+        "log_length_m": 3.8,
+        "vehicle": "TN 69 BU 8041",
+        "party": "Green Lam",
+        "date": "18.12.2026",
+    }
+    return {**body, **changes}
+
+
+def test_the_page_can_download_its_logs_as_an_excel_sheet_with_rounded_girths(tmp_path: Path) -> None:
+    app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        resp = client.post("/export/rear-xlsx", json=_export_body())
+
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["content-type"].startswith(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    assert resp.headers["content-disposition"] == 'attachment; filename="8041. 18.12.2026.xlsx"'
+    # Girths 86 and 100 cm (27.4 and 31.9 cm across), so the volume is that of the rounded girths.
+    expected = (86 * 86 + 100 * 100) * 3.8 / 160000 * 35.315
+    assert resp.headers["x-total-cft"] == f"{expected:.2f}"
+    assert resp.content[:2] == b"PK"
+    assert _sheet_total_cft(resp.content) == pytest.approx(expected)
+
+
+def test_the_sheet_applies_the_configured_correction_factor_like_the_page(tmp_path: Path) -> None:
+    cfg = _build_test_config(tmp_path)
+    cfg.rear_audit.volume_correction_factor = 1.1
+    app = create_app(config=cfg, detector=_StubApiDetector())  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        resp = client.post("/export/rear-xlsx", json=_export_body())
+
+    expected = (86 * 86 + 100 * 100) * 3.8 / 160000 * 35.315 * 1.1
+    assert resp.status_code == 200, resp.text
+    assert _sheet_total_cft(resp.content) == pytest.approx(expected)
+    assert resp.headers["x-total-cft"] == f"{expected:.2f}"
+
+
+def test_the_excel_export_refuses_a_request_with_nothing_to_put_on_the_sheet(tmp_path: Path) -> None:
+    app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
+    bad_bodies = [
+        _export_body(logs=[]),
+        _export_body(logs=[{"diameter_cm": 0}]),
+        _export_body(logs=[{"diameter_cm": 5000}]),
+        _export_body(log_length_m=0),
+        _export_body(vehicle="x" * 41),
+    ]
+
+    with TestClient(app) as client:
+        assert [client.post("/export/rear-xlsx", json=body).status_code for body in bad_bodies] == [422] * 5
