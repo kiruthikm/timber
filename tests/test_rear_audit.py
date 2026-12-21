@@ -17,8 +17,10 @@ from src.detector import DetectionOutput, TimberDetector
 from src.rear_audit import (
     RearAuditPipeline,
     _LogCandidate,
+    _Outline,
     _RESCUE_STARTS,
     _looks_like_log_stack,
+    _polish_outline,
     _free_space_seeds,
     _is_overlapping_candidate,
     _prepare_snap_image,
@@ -222,6 +224,32 @@ def test_rescue_finds_a_dim_log_at_the_edge_of_the_stack(monkeypatch: pytest.Mon
     # With only the usual few starts the snap does not reach this log, so the grid is what finds it.
     monkeypatch.setattr("src.rear_audit._RESCUE_EDGE_STARTS", _RESCUE_STARTS)
     assert _rescue_pipeline()._rescue_missed_logs(image, list(existing), []) == existing
+
+
+def test_polish_moves_an_outline_stuck_off_centre_onto_the_log() -> None:
+    """An outline that settled 20 px off and a little small is pulled onto the log's own rim."""
+    image, existing = _grid_scene(missing_log=True)
+    smooth, sigma, x_off, y_off = _prepare_snap_image(image, existing, 70.0)
+    stuck = _Outline(
+        center_xy=(330.0 - x_off + 14.0, 330.0 - y_off - 14.0), radius=62.0, edge_cover=0.56, lit_face=0.56, fit_rms=0.05
+    )
+
+    polished = _polish_outline(smooth, sigma, stuck, existing, 70.0, (x_off, y_off))
+
+    assert polished is not stuck
+    assert polished.center_xy == pytest.approx((330.0 - x_off, 330.0 - y_off), abs=5.0)
+    assert polished.radius == pytest.approx(70.0, abs=4.0)
+    assert polished.evidence > stuck.evidence
+
+
+def test_polish_keeps_an_outline_that_is_already_on_the_log() -> None:
+    """When no start scores clearly higher the outline is returned as it was."""
+    image, existing = _grid_scene(missing_log=True)
+    smooth, sigma, x_off, y_off = _prepare_snap_image(image, existing, 70.0)
+    on_the_log = _snap_outline(smooth, 330.0 - x_off, 330.0 - y_off, 70.0, sigma)
+    assert on_the_log is not None
+
+    assert _polish_outline(smooth, sigma, on_the_log, existing, 70.0, (x_off, y_off)) is on_the_log
 
 
 def test_rescue_ignores_an_empty_gap_between_logs() -> None:

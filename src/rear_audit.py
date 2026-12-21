@@ -183,6 +183,13 @@ _RESCUE_MAX_SEED_OPEN_SECTOR_DEG = 260.0
 _RESCUE_EDGE_STARTS = tuple(
     (0.25 * i, 0.25 * j) for i in range(-3, 4) for j in range(-3, 4) if math.hypot(i, j) * 0.25 <= 0.8
 )
+# An accepted outline is then polished: a snap can settle on a ring a little off the log's centre
+# (one rescued log came out 30 px off, a few percent small), so a few starts around it are tried
+# and the best-scoring outline replaces it when it scores clearly higher.
+_RESCUE_POLISH_OFFSETS = tuple((0.2 * a, 0.2 * b) for a in (-1, 0, 1) for b in (-1, 0, 1))
+_RESCUE_POLISH_RADII = (0.9, 1.0, 1.1)
+_RESCUE_POLISH_MARGIN = 0.02  # evidence the polished outline must gain
+_RESCUE_POLISH_MAX_SHIFT = 0.4  # of the radius
 _RESCUE_MAX_SHARE = 0.15  # never add more than this share of the logs already accepted
 _RESCUE_MAX_SEEDS = 60  # bounds the work on a busy photo (holes come first, then rejected circles)
 _RESCUE_STARTS = ((0.0, 0.0), (-0.45, 0.0), (0.45, 0.0), (0.0, -0.45), (0.0, 0.45))
@@ -398,6 +405,57 @@ def _prepare_snap_image(
     gray = cv2.createCLAHE(clipLimit=2.2, tileGridSize=tiles).apply(gray)
     sigma = max(1.5, 0.025 * med_r)
     return cv2.GaussianBlur(gray, (0, 0), sigma).astype(np.float32), sigma, x1, y1
+
+
+def _outline_is_a_log(
+    outline: _Outline,
+    existing: list[_LogCandidate],
+    med_r: float,
+    offset: tuple[int, int],
+) -> bool:
+    """Whether a snapped outline passes the rescue checks: size, clarity, roundness, enclosed by logs."""
+    low, high = _RESCUE_SIZE_BAND
+    return (
+        low * med_r <= outline.radius <= high * med_r
+        and outline.evidence >= _RESCUE_MIN_EVIDENCE
+        and outline.edge_cover >= _RESCUE_MIN_EDGE_COVER
+        and outline.lit_face >= _RESCUE_MIN_LIT_FACE
+        and outline.fit_rms <= _RESCUE_MAX_FIT_RMS
+        and _open_sector_deg(
+            outline.center_xy[0] + offset[0], outline.center_xy[1] + offset[1], outline.radius, existing, 2.0 * med_r
+        )
+        <= _RESCUE_MAX_OPEN_SECTOR_DEG
+    )
+
+
+def _polish_outline(
+    smooth: np.ndarray,
+    sigma: float,
+    outline: _Outline,
+    existing: list[_LogCandidate],
+    med_r: float,
+    offset: tuple[int, int],
+) -> _Outline:
+    """The best-scoring outline from a few starts around ``outline``, or ``outline`` itself.
+
+    A start only counts when it settles near the original (centre within
+    ``_RESCUE_POLISH_MAX_SHIFT`` radii, radius within 0.8-1.25x) and passes the rescue checks.
+    """
+    radius = outline.radius
+    best = outline
+    for dx, dy in _RESCUE_POLISH_OFFSETS:
+        for factor in _RESCUE_POLISH_RADII:
+            found = _snap_outline(
+                smooth, outline.center_xy[0] + dx * radius, outline.center_xy[1] + dy * radius, factor * radius, sigma
+            )
+            if found is None or not (0.8 * radius <= found.radius <= 1.25 * radius):
+                continue
+            shift = math.hypot(found.center_xy[0] - outline.center_xy[0], found.center_xy[1] - outline.center_xy[1])
+            if shift > _RESCUE_POLISH_MAX_SHIFT * radius or not _outline_is_a_log(found, existing, med_r, offset):
+                continue
+            if found.evidence > best.evidence:
+                best = found
+    return best if best.evidence >= outline.evidence + _RESCUE_POLISH_MARGIN else outline
 
 
 def _sanitize_session_id(raw_id: str) -> str:
@@ -928,45 +986,43 @@ class RearAuditPipeline:
         smooth, sigma, x1, y1 = prepared
 
         outlines: list[_Outline] = []
-        low, high = _RESCUE_SIZE_BAND
         for sx, sy, sr, starts in kept_seeds:
             for dx, dy in starts:
                 outline = _snap_outline(smooth, sx + dx * med_r - x1, sy + dy * med_r - y1, sr, sigma)
-                if outline is None or not (low * med_r <= outline.radius <= high * med_r):
-                    continue
-                if (
-                    outline.evidence >= _RESCUE_MIN_EVIDENCE
-                    and outline.edge_cover >= _RESCUE_MIN_EDGE_COVER
-                    and outline.lit_face >= _RESCUE_MIN_LIT_FACE
-                    and outline.fit_rms <= _RESCUE_MAX_FIT_RMS
-                    and _open_sector_deg(
-                        outline.center_xy[0] + x1, outline.center_xy[1] + y1, outline.radius, existing, med_d
-                    )
-                    <= _RESCUE_MAX_OPEN_SECTOR_DEG
-                ):
+                if outline is not None and _outline_is_a_log(outline, existing, med_r, (x1, y1)):
                     outlines.append(outline)
 
         image_area_px = float(height * width)
         combined = list(existing)
         added = 0
         limit = max(2, int(_RESCUE_MAX_SHARE * len(existing)))
-        for outline in sorted(outlines, key=lambda o: o.evidence, reverse=True):
-            radius = outline.radius
-            cand = _LogCandidate(
+        def as_candidate(outline: _Outline) -> _LogCandidate:
+            return _LogCandidate(
                 center_xy=(outline.center_xy[0] + x1, outline.center_xy[1] + y1),
-                diameter_px=2.0 * radius,
+                diameter_px=2.0 * outline.radius,
                 circularity=0.90,
-                area_px=math.pi * radius * radius,
+                area_px=math.pi * outline.radius * outline.radius,
                 confidence=0.40,
                 method="rescue",
                 ring_support=outline.edge_cover,
             )
-            if not self._passes_geometry_filter(cand.area_px, 1.0, image_area_px):
+
+        def acceptable(cand: _LogCandidate) -> bool:
+            return (
+                self._passes_geometry_filter(cand.area_px, 1.0, image_area_px)
+                and not self._is_sky_like_patch(image_bgr, cand.center_xy[0], cand.center_xy[1], 0.5 * cand.diameter_px)
+                and not _is_overlapping_candidate(cand, combined)
+            )
+
+        for outline in sorted(outlines, key=lambda o: o.evidence, reverse=True):
+            cand = as_candidate(outline)
+            if not acceptable(cand):
                 continue
-            if self._is_sky_like_patch(image_bgr, cand.center_xy[0], cand.center_xy[1], radius):
-                continue
-            if _is_overlapping_candidate(cand, combined):
-                continue
+            polished = _polish_outline(smooth, sigma, outline, existing, med_r, (x1, y1))
+            if polished is not outline:
+                better = as_candidate(polished)
+                if acceptable(better):
+                    cand = better
             combined.append(cand)
             added += 1
             if added >= limit:
