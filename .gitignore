@@ -63,3 +63,6 @@ Thumbs.db
 
 # Pilot footage and photos
 data/pilot/
+
+# The team's own hand tally sheet, kept only as a reference for the export layout
+/8041. 18.12.2026.xlsx
