@@ -944,3 +944,34 @@ def test_the_excel_export_refuses_a_request_with_nothing_to_put_on_the_sheet(tmp
 
     with TestClient(app) as client:
         assert [client.post("/export/rear-xlsx", json=body).status_code for body in bad_bodies] == [422] * 5
+
+
+def test_a_log_one_photo_misreads_is_corrected_from_the_other_photos_of_the_load(tmp_path: Path) -> None:
+    app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
+    stack = {"location": "stack", "source": "detected"}
+    grid = [{**stack, "x": 50 + 60 * c, "y": 50 + 60 * r, "diameter_px": 52} for r in range(4) for c in range(4)]
+    misread = [{**m, "diameter_px": 34} if i == 5 else m for i, m in enumerate(grid)]  # photo two locked onto a ring
+
+    with TestClient(app) as client:
+        load_id = _new_load(client, sets=3)
+        for number, (session, marks) in enumerate((("size_one", grid), ("size_two", misread), ("size_three", grid)), 1):
+            _upload_rear(client, session)
+            saved = client.post(
+                "/corrections/rear",
+                json={"session_id": session, "marks": marks, "removed_log_ids": [], "cm_per_px": 0.5, "log_length_m": 3.8},
+            )
+            assert saved.status_code == 200, saved.text
+            data = client.put(f"/loads/{load_id}/sets/{number}/photo", json={"session_id": session}).json()
+
+        sizes = data["sets"][1]["sizes"]
+        assert sizes["photos"] == 3 and sizes["compared"] == 16 and sizes["disagree"] == []
+        assert [(fix["index"], fix["diameter_px"], round(fix["fixed_px"])) for fix in sizes["corrected"]] == [(5, 34.0, 52)]
+        assert client.get(f"/outputs/{sizes['overlay']}").status_code == 200
+
+        report = client.get(f"/loads/{load_id}").json()["report"]
+        second = report["sets"][1]
+        photo = data["sets"][1]["photo"]["volume_cft"]
+        assert (second["sizes_corrected"], second["sizes_disagree"]) == (1, 0)
+        assert second["photo_volume_checked_cft"] > photo  # the misread log was too small
+        assert report["sets"][0]["photo_volume_checked_cft"] is None
+        assert report["volume_size_checked_cft"] is None  # the last photo is the load, and it needed nothing

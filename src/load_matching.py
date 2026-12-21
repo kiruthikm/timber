@@ -7,6 +7,11 @@ the set (``SetMatch``), and draws the photo with its new logs marked so a person
 
 A pair is only matched again when the logs of one of its two photos changed, so adding a photo
 or saving a correction costs one or two matches, not the whole load.
+
+The matched pairs are also followed through the photos to check the size of each log against the
+same log in the other photos (``src/size_consensus.py``); the result is stored on each set as a
+``SizeCheck``, with a picture of the logs that were corrected or that the photos disagree about.
+It never changes a photo's own count, sizes or saved volume.
 """
 
 from __future__ import annotations
@@ -21,15 +26,18 @@ import cv2
 import numpy as np
 
 from src.corrections import source_image_path
-from src.loads import Load, LoadStore, SetMatch, SetPhoto, read_json
+from src.loads import Load, LoadStore, SetMatch, SetPhoto, SizeCheck, read_json
 from src.photo_match import Circle, find_markers, match_logs
 from src.schemas import RearAuditConfig
+from src.size_consensus import PhotoSizes, reconcile_sizes
 
 logger = logging.getLogger(__name__)
 
 _GREEN = (60, 200, 60)
 _RED = (40, 40, 230)
 _GREY = (210, 210, 210)
+_BLUE = (230, 120, 30)
+_ORANGE = (0, 140, 255)
 
 
 def session_circles(outputs_root: Path, session_id: str, expected_count: int) -> Optional[list[Circle]]:
@@ -115,7 +123,12 @@ def _match_pair(
     if circles_a is None or circles_b is None:
         return None
     signature = _signature(circles_a, circles_b, previous.session_id, photo.session_id)
-    if existing is not None and existing.signature == signature and existing.applies_to(photo, previous.session_id, previous.count):
+    if (
+        existing is not None
+        and existing.signature == signature
+        and existing.applies_to(photo, previous.session_id, previous.count)
+        and (existing.pairs or not existing.matched)
+    ):
         return existing
 
     image_a = _read_image(outputs_root, previous.session_id)
@@ -157,6 +170,7 @@ def _match_pair(
         new_logs=[circles_b[j] for j in result.new_indices],
         lost_logs=result.lost_positions,
         overlay=overlay,
+        pairs=[(int(i), int(j)) for i, j in result.pairs],
     )
 
 
@@ -185,4 +199,109 @@ def refresh_load_matches(
         if wanted != item.match:
             store.set_match(load_id, item.index, wanted)
         previous = item.photo
+    return _refresh_size_checks(store, load_id, outputs_root)
+
+
+def _draw_size_overlay(image: np.ndarray, circles: list[Circle], result: PhotoSizes) -> np.ndarray:
+    """The photo with the corrected logs in blue (the old size in red) and the disputed logs in orange."""
+    out = image.copy()
+    thickness = max(2, int(round(max(out.shape[:2]) / 700)))
+    marked = {fix.index for fix in result.corrected} | {fix.index for fix in result.disagree}
+    for i, (x, y, d) in enumerate(circles):
+        if i not in marked:
+            cv2.circle(out, (int(round(x)), int(round(y))), int(round(d / 2)), _GREY, thickness)
+    for fix in result.corrected:
+        centre = (int(round(fix.x)), int(round(fix.y)))
+        cv2.circle(out, centre, int(round(fix.diameter_px / 2)), _RED, thickness)
+        cv2.circle(out, centre, int(round((fix.fixed_px or fix.diameter_px) / 2)), _BLUE, thickness * 2)
+    for fix in result.disagree:
+        cv2.circle(out, (int(round(fix.x)), int(round(fix.y))), int(round(fix.diameter_px / 2)), _ORANGE, thickness * 2)
+    scale = max(out.shape[:2]) / 1600.0
+    for row, (line, colour) in enumerate(
+        (
+            ("blue: size corrected from the other photos (old size in red)", _BLUE),
+            ("orange: the photos disagree about this size, check it", _ORANGE),
+        )
+    ):
+        origin = (int(24 * scale), int((48 + 44 * row) * scale))
+        cv2.putText(out, line, origin, cv2.FONT_HERSHEY_SIMPLEX, 1.1 * scale, (255, 255, 255), int(6 * scale) + 1)
+        cv2.putText(out, line, origin, cv2.FONT_HERSHEY_SIMPLEX, 1.1 * scale, colour, int(3 * scale) + 1)
+    return out
+
+
+def _size_overlay_name(session_id: str) -> str:
+    return f"snapshots/{session_id}_sizes.jpg"
+
+
+def _refresh_size_checks(store: LoadStore, load_id: str, outputs_root: Path) -> Load:
+    """Check each photo's log sizes against the other photos of the load and store the result.
+
+    The matched pairs of neighbouring photos are followed through the photos, so a log seen in
+    three photos has three readings. A photo with no usable match to a neighbour is checked only
+    against the photos it is linked to; a set with nothing to compare with has no check.
+    """
+    load = store.get(load_id)
+    if load.photo_scope != "cumulative":
+        return load
+    usable = []
+    for item in sorted(load.sets, key=lambda s: s.index):
+        if item.photo is None:
+            continue
+        circles = session_circles(outputs_root, item.photo.session_id, item.photo.count)
+        if circles:
+            usable.append((item, circles))
+
+    wanted: dict[int, Optional[SizeCheck]] = {item.index: None for item in load.sets}
+    if len(usable) >= 2:
+        pairs = []
+        for (earlier, _), (later, _) in zip(usable, usable[1:]):
+            found = later.match
+            linked = (
+                found is not None
+                and found.confident
+                and bool(found.pairs)
+                and found.applies_to(later.photo, earlier.photo.session_id, earlier.photo.count)
+            )
+            pairs.append(list(found.pairs) if linked else None)
+        results = reconcile_sizes([circles for _, circles in usable], pairs)
+        for (item, circles), result in zip(usable, results):
+            if not result.compared:
+                continue
+            check = SizeCheck(
+                session_id=item.photo.session_id,
+                count=item.photo.count,
+                photos=len(usable),
+                compared=result.compared,
+                corrected=result.corrected,
+                disagree=result.disagree,
+                volume_ratio=result.volume_ratio,
+            )
+            stored = item.sizes
+            needs_picture = bool(check.corrected or check.disagree)
+            unchanged = stored is not None and stored.model_copy(update={"overlay": None}) == check
+            if unchanged and (not needs_picture or (stored.overlay and (outputs_root / stored.overlay).is_file())):
+                check = stored  # nothing changed: keep the stored check and its picture
+            elif needs_picture:
+                check.overlay = _draw_size_picture(outputs_root, item.photo.session_id, circles, result)
+            wanted[item.index] = check
+
+    for item in load.sets:
+        if wanted[item.index] != item.sizes:
+            store.set_sizes(load_id, item.index, wanted[item.index])
     return store.get(load_id)
+
+
+def _draw_size_picture(outputs_root: Path, session_id: str, circles: list[Circle], result: PhotoSizes) -> Optional[str]:
+    """Save the picture of the checked logs; its name relative to the outputs folder, or ``None``."""
+    image = _read_image(outputs_root, session_id)
+    if image is None:
+        return None
+    name = _size_overlay_name(session_id)
+    target = outputs_root / name
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if cv2.imwrite(str(target), _draw_size_overlay(image, circles, result), [cv2.IMWRITE_JPEG_QUALITY, 85]):
+            return name
+    except OSError:
+        logger.warning("Could not save the size-check picture for %s", session_id, exc_info=True)
+    return None

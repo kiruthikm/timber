@@ -203,3 +203,135 @@ def test_unreadable_saved_results_are_not_usable(tmp_path: Path, body: str) -> N
     path.write_text(body, encoding="utf-8")
 
     assert session_circles(tmp_path, "bad", 1) is None
+
+
+# --- the size check: each log's size against the same log in the other photos -----------------
+
+
+def _three_photos(tmp_path: Path, second_reading: dict[int, float], third_reading: dict[int, float] | None = None):
+    """Three photos of one stack; the second (and third) read some logs at another size."""
+    base = _stack(4)  # 32 logs
+    photos = []
+    for session, wrong in (("photo_one", {}), ("photo_two", second_reading), ("photo_three", third_reading or {})):
+        circles = [(x, y, wrong.get(i, d)) for i, (x, y, d) in enumerate(base)]
+        _write_report(tmp_path, session, circles)
+        _write_source(tmp_path, session)
+        photos.append((session, circles))
+    store = LoadStore(tmp_path)
+    load = store.create("SIZES 1")
+    for number, (session, circles) in enumerate(photos, start=1):
+        store.add_set(load.load_id)
+        store.set_photo(load.load_id, number, SetPhoto(session_id=session, count=len(circles), volume_cft=100.0 * number))
+    return store, load.load_id, base
+
+
+def test_a_log_one_photo_misreads_is_corrected_from_the_two_photos_that_agree(tmp_path: Path) -> None:
+    base = _stack(4)
+    store, load_id, _ = _three_photos(tmp_path, {5: base[5][2] * 0.6, 9: base[9][2] * 1.5})
+
+    refreshed = refresh_load_matches(store, load_id, tmp_path, RearAuditConfig())
+
+    one, two, three = (s.sizes for s in refreshed.sets)
+    assert one is not None and two is not None and three is not None
+    assert not one.corrected and not three.corrected and not one.disagree
+    assert sorted(fix.index for fix in two.corrected) == [5, 9]
+    fix = next(f for f in two.corrected if f.index == 5)
+    assert fix.diameter_px == pytest.approx(base[5][2] * 0.6) and fix.fixed_px == pytest.approx(base[5][2], rel=1e-3)
+    assert two.photos == 3 and two.compared == 32
+    sizes = [d for _, _, d in base]
+    read = [d * {5: 0.6, 9: 1.5}.get(i, 1.0) for i, d in enumerate(sizes)]
+    assert two.volume_ratio == pytest.approx(sum(d * d for d in sizes) / sum(d * d for d in read), rel=1e-4)
+    assert two.overlay == "snapshots/photo_two_sizes.jpg" and one.overlay is None
+    picture = cv2.imread(str(tmp_path / two.overlay))
+    assert picture is not None and picture.shape == (1500, 2200, 3)
+    # Stored on the load, and the photo's own count and volume are untouched.
+    assert store.get(load_id).sets[1].sizes == two
+    assert refreshed.sets[1].photo.volume_cft == 200.0 and refreshed.sets[1].photo.count == 32
+
+
+def test_logs_the_photos_cannot_agree_on_are_flagged_in_every_photo(tmp_path: Path) -> None:
+    base = _stack(4)
+    store, load_id, _ = _three_photos(tmp_path, {7: base[7][2] * 0.8}, {7: base[7][2] * 1.25})
+
+    refreshed = refresh_load_matches(store, load_id, tmp_path, RearAuditConfig())
+
+    for item in refreshed.sets:
+        assert item.sizes is not None and not item.sizes.corrected
+        assert [fix.index for fix in item.sizes.disagree] == [7]
+        assert item.sizes.overlay is not None and (tmp_path / item.sizes.overlay).is_file()
+
+
+def test_photos_that_agree_leave_a_check_with_nothing_to_show(tmp_path: Path) -> None:
+    store, load_id, _ = _three_photos(tmp_path, {})
+
+    refreshed = refresh_load_matches(store, load_id, tmp_path, RearAuditConfig())
+
+    for item in refreshed.sets:
+        assert item.sizes is not None and item.sizes.compared == 32 and item.sizes.overlay is None
+        assert not item.sizes.corrected and not item.sizes.disagree and item.sizes.volume_ratio == 1.0
+    assert not list((tmp_path / "snapshots").glob("*_sizes.jpg"))
+
+
+def test_a_lone_photo_has_no_size_check(tmp_path: Path) -> None:
+    first, second = _stack(4), _stack(5)
+    for session, circles in (("photo_one", first), ("photo_two", second)):
+        _write_report(tmp_path, session, circles)
+    store, load_id = _load_with_two_photos(tmp_path, first, second)
+    store.set_photo(load_id, 2, SetPhoto(session_id="photo_two", count=len(second)))
+    store._update_set(load_id, 1, lambda item: setattr(item, "photo", None))
+
+    assert all(item.sizes is None for item in refresh_load_matches(store, load_id, tmp_path, RearAuditConfig()).sets)
+
+
+def test_the_size_check_is_not_redrawn_while_nothing_changed(tmp_path: Path, monkeypatch) -> None:
+    base = _stack(4)
+    store, load_id, _ = _three_photos(tmp_path, {5: base[5][2] * 0.6})
+    drawn = []
+    real = load_matching._draw_size_overlay
+    monkeypatch.setattr(load_matching, "_draw_size_overlay", lambda *a, **k: drawn.append(1) or real(*a, **k))
+
+    first = refresh_load_matches(store, load_id, tmp_path, RearAuditConfig())
+    second = refresh_load_matches(store, load_id, tmp_path, RearAuditConfig())
+
+    assert len(drawn) == 1 and first.sets[1].sizes == second.sets[1].sizes
+    (tmp_path / first.sets[1].sizes.overlay).unlink()  # a picture that went missing is drawn again
+    refresh_load_matches(store, load_id, tmp_path, RearAuditConfig())
+    assert len(drawn) == 2
+
+
+def test_a_person_fixing_a_size_changes_the_check(tmp_path: Path) -> None:
+    base = _stack(4)
+    store, load_id, _ = _three_photos(tmp_path, {5: base[5][2] * 0.6})
+    assert refresh_load_matches(store, load_id, tmp_path, RearAuditConfig()).sets[1].sizes.corrected
+
+    # The person saves photo two with log 5 sized right: the other photos no longer disagree.
+    _write_checked(tmp_path, "photo_two", base)
+    store.update_photo_by_session("photo_two", len(base), 200.0, checked=True)
+    refreshed = refresh_load_matches(store, load_id, tmp_path, RearAuditConfig())
+
+    assert not refreshed.sets[1].sizes.corrected and refreshed.sets[1].sizes.overlay is None
+
+
+def test_switching_matching_off_clears_the_size_checks(tmp_path: Path) -> None:
+    base = _stack(4)
+    store, load_id, _ = _three_photos(tmp_path, {5: base[5][2] * 0.6})
+    assert refresh_load_matches(store, load_id, tmp_path, RearAuditConfig()).sets[1].sizes is not None
+
+    refreshed = refresh_load_matches(store, load_id, tmp_path, RearAuditConfig(), enabled=False)
+
+    assert all(item.sizes is None for item in refreshed.sets)
+
+
+def test_a_stored_match_without_its_pairs_is_matched_again(tmp_path: Path, monkeypatch) -> None:
+    base = _stack(4)
+    store, load_id, _ = _three_photos(tmp_path, {})
+    refresh_load_matches(store, load_id, tmp_path, RearAuditConfig())
+    old = store.get(load_id).sets[1].match
+    store.set_match(load_id, 2, old.model_copy(update={"pairs": []}))  # a match saved before pairs were kept
+    calls = []
+    real = load_matching.match_logs
+    monkeypatch.setattr(load_matching, "match_logs", lambda *a, **k: calls.append(1) or real(*a, **k))
+
+    refreshed = refresh_load_matches(store, load_id, tmp_path, RearAuditConfig())
+
+    assert len(calls) == 1 and len(refreshed.sets[1].match.pairs) == len(base)

@@ -845,6 +845,26 @@ function newLogsNote(result, set) {
   return notes;
 }
 
+// How the sizes of a set's photo compare with the same logs in the other photos of the load.
+function sizeNotes(result, set) {
+  const sizes = set.sizes;
+  if (!sizes) return [];
+  const others = `${sizes.photos - 1} other photo${sizes.photos === 2 ? "" : "s"}`;
+  const fixed = sizes.corrected.length;
+  const flagged = sizes.disagree.length;
+  const notes = [el("div", {class: "small"}, fixed || flagged
+    ? `sizes checked against ${others}: ${fixed} corrected${flagged ? `, ${flagged} where the photos disagree (check by eye)` : ""}`
+    : `sizes checked against ${others}: all agree`)];
+  if (result.photo_volume_checked_cft !== null && result.photo_volume_checked_cft !== undefined) {
+    notes.push(el("div", {class: "small"}, `${result.photo_volume_checked_cft.toFixed(1)} cft with those sizes corrected`));
+  }
+  if (sizes.overlay) {
+    notes.push(el("div", {class: "small"}, el("a", {href: `/outputs/${sizes.overlay}`, target: "_blank"},
+      "see the size checks")));
+  }
+  return notes;
+}
+
 function loadView(data, actions) {
   const report = data.report;
   const byIndex = new Map(report.sets.map((result) => [result.index, result]));
@@ -875,7 +895,7 @@ function loadView(data, actions) {
       el("td", {"data-label": "Set"}, String(set.index)),
       el("td", {"data-label": "Bay camera count"}, countBox, " ", saveCount,
         set.video && set.video.source === "session" ? el("div", {class: "small"}, "from a video analysis") : ""),
-      el("td", {"data-label": "Phone photo"}, photoBox, " ", sendPhoto, photoNote, photoProblem),
+      el("td", {"data-label": "Phone photo"}, photoBox, " ", sendPhoto, photoNote, photoProblem, ...sizeNotes(result, set)),
       el("td", {class: "num", "data-label": "New in this set"}, result.photo_new_count === null || result.photo_new_count === undefined
         ? "–" : `${result.photo_new_count}${newVolume}`, ...newLogsNote(result, set)),
       el("td", {class: "num", "data-label": "Photo − camera"}, signed(result.difference)),
@@ -889,7 +909,9 @@ function loadView(data, actions) {
       el("p", {class: "hint", style: "margin:0 0 12px"}, report.message),
       el("div", {class: "stats"},
         stat(report.photo_total, "logs by phone photo"), stat(report.video_total, "logs by bay camera"),
-        stat(signed(report.difference), "photo − camera"), stat(volume, "cft by photo")),
+        stat(signed(report.difference), "photo − camera"), stat(volume, "cft by photo"),
+        ...(report.volume_size_checked_cft === null || report.volume_size_checked_cft === undefined ? []
+          : [stat(report.volume_size_checked_cft.toFixed(1), "cft with sizes corrected")])),
       data.sets.length ? el("div", {class: "table-wrap"}, el("table", {class: "sets"}, el("thead", {}, head), el("tbody", {}, ...rows)))
         : el("p", {class: "hint"}, "No sets yet. Add the first set when loading starts."),
       el("div", {class: "row", style: "margin-top:12px"}, addSet,

@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from src.photo_quality import PhotoCheck
+from src.size_consensus import SizeFix
 from src.loads import (
     Load,
     LoadNotFound,
@@ -16,6 +17,7 @@ from src.loads import (
     SetNotFound,
     SetPhoto,
     SetVideo,
+    SizeCheck,
     summarize_load,
 )
 
@@ -343,3 +345,78 @@ def test_the_store_lists_loads_newest_first_and_skips_files_that_are_not_loads(t
 
     assert [l.plate for l in store.all_loads()] == ["NEW2", "OLD1"]
     assert LoadStore(tmp_path / "empty").all_loads() == []
+
+
+def _sizes(session: str, count: int, corrected: int = 0, disagree: int = 0, ratio: float = 1.0) -> SizeCheck:
+    fix = SizeFix(index=0, x=1.0, y=2.0, diameter_px=100.0, fixed_px=120.0, readings_px=[120.0, 100.0, 120.0])
+    return SizeCheck(
+        session_id=session, count=count, photos=3, compared=count,
+        corrected=[fix] * corrected, disagree=[fix.model_copy(update={"fixed_px": None})] * disagree, volume_ratio=ratio,
+    )
+
+
+def test_the_size_check_is_reported_per_set_and_the_checked_volume_is_kept_apart() -> None:
+    sets = [_set(1, photo=10, volume=100.0), _set(2, photo=20, volume=200.0), _set(3, photo=30, volume=300.0)]
+    sets[1].sizes = _sizes("s2", 20, corrected=3, disagree=1, ratio=1.05)
+    sets[2].sizes = _sizes("s3", 30, corrected=2, ratio=0.98)
+
+    report = summarize_load(_load(sets))
+
+    first, second, third = report.sets
+    assert (first.sizes_corrected, first.photo_volume_checked_cft) == (None, None)
+    assert (second.sizes_corrected, second.sizes_disagree, second.photo_volume_checked_cft) == (3, 1, 210.0)
+    assert (third.sizes_corrected, third.photo_volume_checked_cft) == (2, 294.0)
+    assert report.volume_cft == 300.0  # the check never changes the photo's own volume
+    assert report.volume_size_checked_cft == 294.0  # the last photo's, corrected
+
+
+def test_a_check_that_found_nothing_to_correct_gives_no_checked_volume() -> None:
+    sets = [_set(1, photo=10, volume=100.0), _set(2, photo=20, volume=200.0)]
+    sets[1].sizes = _sizes("s2", 20, corrected=0, disagree=2)
+
+    report = summarize_load(_load(sets))
+
+    assert (report.sets[1].sizes_corrected, report.sets[1].sizes_disagree) == (0, 2)
+    assert report.sets[1].photo_volume_checked_cft is None and report.volume_size_checked_cft is None
+
+
+def test_only_the_last_photo_decides_the_checked_volume_of_the_load() -> None:
+    sets = [_set(1, photo=10, volume=100.0), _set(2, photo=20, volume=200.0)]
+    sets[0].sizes = _sizes("s1", 10, corrected=1, ratio=1.2)
+
+    report = summarize_load(_load(sets))
+
+    assert report.sets[0].photo_volume_checked_cft == 120.0
+    assert report.volume_size_checked_cft is None  # photo two is the load, and it has no correction
+
+
+def test_a_size_check_is_ignored_once_its_photo_was_replaced_or_recounted() -> None:
+    sets = [_set(1, photo=10, volume=100.0), _set(2, photo=21, volume=200.0)]
+    sets[1].sizes = _sizes("s2", 20, corrected=3, ratio=1.05)  # checked when the photo held 20 logs
+    sets[0].sizes = _sizes("another_photo", 10, corrected=1, ratio=1.2)
+
+    report = summarize_load(_load(sets))
+
+    assert all(r.sizes_corrected is None and r.photo_volume_checked_cft is None for r in report.sets)
+    assert report.volume_size_checked_cft is None
+
+
+def test_set_only_photos_have_no_size_check() -> None:
+    sets = [_set(1, photo=10, volume=100.0), _set(2, photo=20, volume=200.0)]
+    report = summarize_load(_load(sets, scope="set_only"))
+
+    assert report.volume_size_checked_cft is None
+
+
+def test_replacing_a_photo_drops_its_size_check_and_the_store_keeps_one(tmp_path: Path) -> None:
+    store = LoadStore(tmp_path)
+    load = store.create("A2")
+    store.add_set(load.load_id)
+    store.set_photo(load.load_id, 1, SetPhoto(session_id="one", count=10))
+    check = _sizes("one", 10, corrected=1, disagree=1)
+    store.set_sizes(load.load_id, 1, check)
+    assert store.get(load.load_id).sets[0].sizes == check
+
+    store.set_photo(load.load_id, 1, SetPhoto(session_id="one", count=10))
+
+    assert store.get(load.load_id).sets[0].sizes is None

@@ -29,6 +29,7 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 from src.photo_quality import PhotoCheck
+from src.size_consensus import SizeFix
 
 MAX_SETS = 200
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -84,6 +85,9 @@ class SetMatch(BaseModel):
     new_logs: list[tuple[float, float, float]] = Field(default_factory=list)  # x, y, diameter in this photo
     lost_logs: list[tuple[float, float, float]] = Field(default_factory=list)  # where earlier logs not found would sit
     overlay: Optional[str] = None  # this photo with the new logs marked, relative to the outputs folder
+    # The logs found again: (index in the earlier photo's logs, index in this photo's logs). The size
+    # check follows each log through the photos with these.
+    pairs: list[tuple[int, int]] = Field(default_factory=list)
 
     def applies_to(self, photo: SetPhoto, previous_session_id: str, previous_count: int) -> bool:
         """Still describes these two photos (neither was replaced or recounted since)."""
@@ -95,6 +99,27 @@ class SetMatch(BaseModel):
         )
 
 
+class SizeCheck(BaseModel):
+    """The sizes of a set's photo compared with the same logs in the other photos of the load.
+
+    Never changes the photo's own count, sizes or saved volume; it says which sizes the other
+    photos disagree with, and what the volume would be with the clear misreads corrected.
+    """
+
+    session_id: str  # this set's photo
+    count: int  # logs in this photo when checked
+    photos: int  # photos of the load that were compared, this one included
+    compared: int  # logs of this photo that were also read in another photo
+    corrected: list[SizeFix] = Field(default_factory=list)  # a reading the other photos clearly disagree with
+    disagree: list[SizeFix] = Field(default_factory=list)  # the photos disagree and none can be called right
+    volume_ratio: float = 1.0  # this photo's volume with the corrections, as a share of its own
+    overlay: Optional[str] = None  # this photo with the checked logs marked, relative to the outputs folder
+
+    def applies_to(self, photo: SetPhoto) -> bool:
+        """Still describes this photo (it was not replaced or recounted since)."""
+        return self.session_id == photo.session_id and self.count == photo.count
+
+
 class LoadSet(BaseModel):
     """One round of loading."""
 
@@ -102,6 +127,7 @@ class LoadSet(BaseModel):
     video: Optional[SetVideo] = None
     photo: Optional[SetPhoto] = None
     match: Optional[SetMatch] = None  # this photo against the one before it (cumulative loads)
+    sizes: Optional[SizeCheck] = None  # this photo's log sizes against the other photos (cumulative loads)
 
 
 class Load(BaseModel):
@@ -134,6 +160,10 @@ class SetResult(BaseModel):
     new_by_subtraction: Optional[int] = None  # what subtraction would have said, when matching was used
     lost_count: Optional[int] = None  # earlier logs not found again in this photo
     match_method: Optional[str] = None
+    # The size check against the other photos (see SizeCheck): None when there was nothing to compare with.
+    sizes_corrected: Optional[int] = None  # logs whose size the other photos clearly disagree with
+    sizes_disagree: Optional[int] = None  # logs whose size the photos disagree about, none clearly right
+    photo_volume_checked_cft: Optional[float] = None  # this photo's volume with the corrections; only when some were made
     message: str = ""
 
 
@@ -150,6 +180,9 @@ class LoadReport(BaseModel):
     difference: int = 0  # photo minus video, over the sets that have both
     volume_cft: Optional[float] = None
     volume_complete: bool = False  # every photo had a volume
+    # The load's volume with the clear size misreads of its last photo corrected from the other photos;
+    # only when some were made. ``volume_cft`` is never changed by the check.
+    volume_size_checked_cft: Optional[float] = None
     sets_ok: int = 0
     sets_to_review: int = 0
     message: str = ""
@@ -157,6 +190,26 @@ class LoadReport(BaseModel):
 
 def _allowed(expected: int, tolerance_logs: int, tolerance_pct: float) -> int:
     return max(int(tolerance_logs), int(round(tolerance_pct / 100.0 * expected)))
+
+
+def _size_fields(item: LoadSet) -> dict:
+    """The size-check figures of a set's photo, when its stored check still describes that photo."""
+    sizes = item.sizes
+    if sizes is None or item.photo is None or not sizes.applies_to(item.photo):
+        return {}
+    return {
+        "sizes_corrected": len(sizes.corrected),
+        "sizes_disagree": len(sizes.disagree),
+        "photo_volume_checked_cft": _checked_volume(item),
+    }
+
+
+def _checked_volume(item: LoadSet) -> Optional[float]:
+    """The photo's volume with the clear size misreads corrected; ``None`` when none were made."""
+    sizes, photo = item.sizes, item.photo
+    if photo is None or photo.volume_cft is None or sizes is None or not sizes.applies_to(photo) or not sizes.corrected:
+        return None
+    return round(photo.volume_cft * sizes.volume_ratio, 3)
 
 
 def summarize_load(load: Load, tolerance_logs: int = 1, tolerance_pct: float = 5.0) -> LoadReport:
@@ -179,6 +232,7 @@ def summarize_load(load: Load, tolerance_logs: int = 1, tolerance_pct: float = 5
     volume_total: Optional[float] = 0.0
     volume_complete = True
     saw_photo = False
+    checked_total: Optional[float] = None  # the last photo's volume after the size check, when it changed
 
     for item in sorted(load.sets, key=lambda s: s.index):
         video = item.video.count if item.video else None
@@ -233,6 +287,7 @@ def summarize_load(load: Load, tolerance_logs: int = 1, tolerance_pct: float = 5
             photo_total = count
             volume_total = volume
             volume_complete = volume is not None
+            checked_total = _checked_volume(item)
         else:
             new_count = count
             new_volume = item.photo.volume_cft
@@ -254,6 +309,7 @@ def summarize_load(load: Load, tolerance_logs: int = 1, tolerance_pct: float = 5
             new_by_subtraction=by_subtraction,
             lost_count=lost_count,
             match_method=match_method,
+            **_size_fields(item),
         )
         lost_note = ""
         if lost_count:
@@ -341,6 +397,7 @@ def summarize_load(load: Load, tolerance_logs: int = 1, tolerance_pct: float = 5
         difference=difference_total,
         volume_cft=round(volume_total, 3) if (saw_photo and volume_total is not None and volume_complete) else None,
         volume_complete=bool(saw_photo and volume_complete),
+        volume_size_checked_cft=checked_total if (cumulative and saw_photo and volume_complete) else None,
         sets_ok=sets_ok,
         sets_to_review=to_review,
         message=_load_message(status, results, to_review),
@@ -471,12 +528,17 @@ class LoadStore:
         def change(item: LoadSet) -> None:
             item.photo = photo
             item.match = None  # it described the old photo
+            item.sizes = None
 
         return self._update_set(load_id, index, change)
 
     def set_match(self, load_id: str, index: int, match: Optional[SetMatch]) -> Load:
         """Store (or clear) how this set's photo matched the photo before it."""
         return self._update_set(load_id, index, lambda item: setattr(item, "match", match))
+
+    def set_sizes(self, load_id: str, index: int, sizes: Optional[SizeCheck]) -> Load:
+        """Store (or clear) how this set's photo sizes compared with the other photos of the load."""
+        return self._update_set(load_id, index, lambda item: setattr(item, "sizes", sizes))
 
     def update_photo_by_session(
         self, session_id: str, count: int, volume_cft: Optional[float], checked: bool
