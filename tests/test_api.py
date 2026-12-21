@@ -975,3 +975,62 @@ def test_a_log_one_photo_misreads_is_corrected_from_the_other_photos_of_the_load
         assert second["photo_volume_checked_cft"] > photo  # the misread log was too small
         assert report["sets"][0]["photo_volume_checked_cft"] is None
         assert report["volume_size_checked_cft"] is None  # the last photo is the load, and it needed nothing
+
+
+def test_a_person_can_choose_the_size_of_a_log_the_photos_disagree_about(tmp_path: Path) -> None:
+    app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
+    stack = {"location": "stack", "source": "detected"}
+    grid = [{**stack, "x": 50 + 60 * c, "y": 50 + 60 * r, "diameter_px": 52} for r in range(4) for c in range(4)]
+    # Three different readings of log 5: 40, 52 and 62 px across, none of them within 5% of another.
+    small = [{**m, "diameter_px": 40} if i == 5 else m for i, m in enumerate(grid)]
+    large = [{**m, "diameter_px": 62} if i == 5 else m for i, m in enumerate(grid)]
+
+    with TestClient(app) as client:
+        load_id = _new_load(client, sets=3)
+        for number, (session, marks) in enumerate((("pick_one", grid), ("pick_two", small), ("pick_three", large)), 1):
+            _upload_rear(client, session)
+            saved = client.post(
+                "/corrections/rear",
+                json={"session_id": session, "marks": marks, "removed_log_ids": [], "cm_per_px": 0.5, "log_length_m": 3.8},
+            )
+            assert saved.status_code == 200, saved.text
+            data = client.put(f"/loads/{load_id}/sets/{number}/photo", json={"session_id": session}).json()
+
+        (flag,) = data["sets"][1]["sizes"]["disagree"]
+        assert flag["index"] == 5 and flag["sets"] == [1, 2, 3] and flag["fixed_px"] is None
+        assert client.get(f"/outputs/{flag['picture']}").status_code == 200  # the readings side by side
+        assert client.get(f"/loads/{load_id}").json()["report"]["sets"][1]["sizes_disagree"] == 1
+
+        # Set 1's reading is right: it decides the log in all three photos.
+        chosen = client.put(f"/loads/{load_id}/sets/2/size-pick", json={"index": 5, "reading": 0})
+        assert chosen.status_code == 200, chosen.text
+        body = chosen.json()
+        assert [len(item["sizes"]["picked"]) for item in body["sets"]] == [1, 1, 1]
+        assert all(item["sizes"]["disagree"] == [] for item in body["sets"])
+        assert [(pick["session_id"], round(pick["diameter_px"])) for pick in body["size_picks"]] == [("pick_two", 52)]
+        picked = body["sets"][1]["sizes"]["picked"][0]
+        assert picked["chosen"] == 0 and round(picked["fixed_px"]) == 52
+        assert client.get(f"/outputs/{picked['picture']}").status_code == 200
+        report = client.get(f"/loads/{load_id}").json()["report"]
+        assert [item["sizes_picked"] for item in report["sets"]] == [1, 1, 1]
+        assert report["volume_size_checked_cft"] is not None
+
+        # Take it back from another photo: the log is flagged again and nothing is stored.
+        undone = client.put(f"/loads/{load_id}/sets/3/size-pick", json={"index": 5, "reading": None})
+        assert undone.status_code == 200, undone.text
+        assert undone.json()["size_picks"] == []
+        assert [len(item["sizes"]["disagree"]) for item in undone.json()["sets"]] == [1, 1, 1]
+
+
+def test_a_size_choice_that_cannot_be_made_is_refused_with_a_reason(tmp_path: Path) -> None:
+    app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        load_id = _new_load(client, sets=2)
+        pick = {"index": 0, "reading": 0}
+        assert client.put("/loads/nothing_here/sets/1/size-pick", json=pick).status_code == 404
+        assert client.put(f"/loads/{load_id}/sets/9/size-pick", json=pick).status_code == 404
+        assert client.put(f"/loads/{load_id}/sets/1/size-pick", json={"index": -1, "reading": 0}).status_code == 422
+        assert client.put(f"/loads/{load_id}/sets/1/size-pick", json={"index": 0, "reading": -1}).status_code == 422
+        empty = client.put(f"/loads/{load_id}/sets/1/size-pick", json=pick)  # no photo in the set yet
+        assert empty.status_code == 400 and "not been checked" in empty.json()["detail"]

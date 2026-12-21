@@ -30,7 +30,7 @@ from src.detector import (
 )
 from src.export_xlsx import XLSX_MEDIA_TYPE, SheetLog, build_log_sheet
 from src.live import LiveSession
-from src.load_matching import refresh_load_matches
+from src.load_matching import choose_size, refresh_load_matches
 from src.loads import (
     LoadNotFound,
     LoadStore,
@@ -96,6 +96,14 @@ class SetPhotoRequest(BaseModel):
     """A rear-photo session to use as the photo of a set."""
 
     session_id: str = Field(..., pattern=r"^[A-Za-z0-9_.-]+$")
+
+
+class SizePickRequest(BaseModel):
+    """Which reading of a flagged log is its right size: the log's number in the set's photo, and the
+    position of the reading among its readings; no reading takes an earlier choice back."""
+
+    index: int = Field(..., ge=0)
+    reading: Optional[int] = Field(default=None, ge=0)
 
 
 class ExportLog(BaseModel):
@@ -744,6 +752,20 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"That load has no set {index}.") from None
         refresh_matches(load_id)
         return load_payload(fastapi_app.state.loads.get(load_id))
+
+    @fastapi_app.put("/loads/{load_id}/sets/{index}/size-pick")
+    def pick_log_size(load_id: str, index: int, request: SizePickRequest) -> dict[str, Any]:
+        """Choose which reading of a log the photos disagree about is right (or take the choice back)."""
+        outputs_root = _resolve_outputs_dir(get_config(fastapi_app))
+        try:
+            load = choose_size(fastapi_app.state.loads, load_id, outputs_root, index, request.index, request.reading)
+        except LoadNotFound:
+            raise HTTPException(status_code=404, detail="No load with this id.") from None
+        except SetNotFound:
+            raise HTTPException(status_code=404, detail=f"That load has no set {index}.") from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return load_payload(load)
 
     @fastapi_app.post("/analyze/stream")
     async def analyze_stream(payload: StreamAnalyzeRequest) -> dict[str, Any]:

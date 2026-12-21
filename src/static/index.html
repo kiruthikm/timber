@@ -70,6 +70,11 @@
   .log-table table.sheet tr.total td { position:sticky; bottom:0; background:#fff; border:0; }
   .log-table table.sheet tr.total td.sum { font:700 14px Calibri,"Segoe UI",sans-serif; border-top:1px solid #444;
     border-bottom:3px double #444; }
+  .size-picker { margin-top:6px; }
+  .size-picker summary { cursor:pointer; font-size:13px; }
+  .size-pick { margin:8px 0; padding-top:8px; border-top:1px solid var(--line); }
+  .size-strip { display:block; max-width:100%; height:auto; margin:4px 0 6px; border:1px solid var(--line); }
+  .size-pick .row { gap:6px; }
   .sheet-factor { text-align:right; font:700 14px "Times New Roman",Times,serif; margin-top:8px; }
   .export { margin-top:8px; }
   .export input { font:inherit; padding:6px 8px; border:1px solid var(--line); border-radius:6px; min-width:0; }
@@ -845,16 +850,52 @@ function newLogsNote(result, set) {
   return notes;
 }
 
+// The logs of a photo whose size a person can choose: the ones the photos disagree about, and the ones already
+// chosen. The numbers are those drawn on the size-check picture.
+function sizePicker(set, actions) {
+  const sizes = set.sizes;
+  const logs = [...sizes.disagree, ...sizes.picked].sort((a, b) => a.index - b.index);
+  const rows = logs.map((log, number) => {
+    const chosen = sizes.picked.includes(log);
+    const buttons = log.readings_px.map((reading, position) => {
+      const button = el("button", {type: "button", class: chosen && log.chosen === position ? "primary" : ""},
+        `Use set ${log.sets[position]}'s size`);
+      button.addEventListener("click", () => actions.chooseSize(set.index, log.index, position));
+      return button;
+    });
+    if (chosen) {
+      const undo = el("button", {type: "button"}, "Undo my choice");
+      undo.addEventListener("click", () => actions.chooseSize(set.index, log.index, null));
+      buttons.push(undo);
+    }
+    return el("div", {class: "size-pick"},
+      el("div", {class: "small"}, `Log ${number + 1} · ${chosen ? "you chose its size" : "the photos disagree"}: `
+        + "the circle of each photo's reading is drawn on it"),
+      log.picture ? el("img", {class: "size-strip", src: `/outputs/${log.picture}`, alt: `Log ${number + 1} with each photo's size`}) : "",
+      el("div", {class: "row"}, ...buttons));
+  });
+  const open = sizes.disagree.length ? {open: ""} : {};
+  return el("details", {class: "size-picker", ...open},
+    el("summary", {}, sizes.disagree.length
+      ? `Choose the right size of ${sizes.disagree.length} log${sizes.disagree.length === 1 ? "" : "s"}`
+      : "Sizes you chose"),
+    ...rows);
+}
+
 // How the sizes of a set's photo compare with the same logs in the other photos of the load.
-function sizeNotes(result, set) {
+function sizeNotes(result, set, actions) {
   const sizes = set.sizes;
   if (!sizes) return [];
   const others = `${sizes.photos - 1} other photo${sizes.photos === 2 ? "" : "s"}`;
   const fixed = sizes.corrected.length;
+  const chosen = sizes.picked.length;
   const flagged = sizes.disagree.length;
-  const notes = [el("div", {class: "small"}, fixed || flagged
-    ? `sizes checked against ${others}: ${fixed} corrected${flagged ? `, ${flagged} where the photos disagree (check by eye)` : ""}`
-    : `sizes checked against ${others}: all agree`)];
+  const parts = [];
+  if (fixed) parts.push(`${fixed} corrected`);
+  if (chosen) parts.push(`${chosen} chosen by you`);
+  if (flagged) parts.push(`${flagged} where the photos disagree (choose below)`);
+  const notes = [el("div", {class: "small"},
+    `sizes checked against ${others}: ${parts.length ? parts.join(", ") : "all agree"}`)];
   if (result.photo_volume_checked_cft !== null && result.photo_volume_checked_cft !== undefined) {
     notes.push(el("div", {class: "small"}, `${result.photo_volume_checked_cft.toFixed(1)} cft with those sizes corrected`));
   }
@@ -862,6 +903,7 @@ function sizeNotes(result, set) {
     notes.push(el("div", {class: "small"}, el("a", {href: `/outputs/${sizes.overlay}`, target: "_blank"},
       "see the size checks")));
   }
+  if (flagged || chosen) notes.push(sizePicker(set, actions));
   return notes;
 }
 
@@ -895,7 +937,7 @@ function loadView(data, actions) {
       el("td", {"data-label": "Set"}, String(set.index)),
       el("td", {"data-label": "Bay camera count"}, countBox, " ", saveCount,
         set.video && set.video.source === "session" ? el("div", {class: "small"}, "from a video analysis") : ""),
-      el("td", {"data-label": "Phone photo"}, photoBox, " ", sendPhoto, photoNote, photoProblem, ...sizeNotes(result, set)),
+      el("td", {"data-label": "Phone photo"}, photoBox, " ", sendPhoto, photoNote, photoProblem, ...sizeNotes(result, set, actions)),
       el("td", {class: "num", "data-label": "New in this set"}, result.photo_new_count === null || result.photo_new_count === undefined
         ? "–" : `${result.photo_new_count}${newVolume}`, ...newLogsNote(result, set)),
       el("td", {class: "num", "data-label": "Photo − camera"}, signed(result.difference)),
@@ -1038,6 +1080,11 @@ function loadActions(id) {
       if (value === "" || !(Number(value) >= 0)) throw new Error("Type the number of logs the camera counted.");
       await api(`${base}/sets/${index}/video`, {method: "PUT", headers: JSON_HEADERS,
         body: JSON.stringify({count: Math.round(Number(value))})});
+      await refreshLoads();
+    }),
+    chooseSize: (index, log, reading) => attempt(async () => {
+      await api(`${base}/sets/${index}/size-pick`, {method: "PUT", headers: JSON_HEADERS,
+        body: JSON.stringify({index: log, reading})});
       await refreshLoads();
     }),
     uploadPhoto: (index, input) => attempt(async () => {

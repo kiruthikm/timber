@@ -18,6 +18,7 @@ from src.loads import (
     SetPhoto,
     SetVideo,
     SizeCheck,
+    SizePick,
     summarize_load,
 )
 
@@ -347,11 +348,14 @@ def test_the_store_lists_loads_newest_first_and_skips_files_that_are_not_loads(t
     assert LoadStore(tmp_path / "empty").all_loads() == []
 
 
-def _sizes(session: str, count: int, corrected: int = 0, disagree: int = 0, ratio: float = 1.0) -> SizeCheck:
+def _sizes(
+    session: str, count: int, corrected: int = 0, disagree: int = 0, ratio: float = 1.0, picked: int = 0
+) -> SizeCheck:
     fix = SizeFix(index=0, x=1.0, y=2.0, diameter_px=100.0, fixed_px=120.0, readings_px=[120.0, 100.0, 120.0])
     return SizeCheck(
         session_id=session, count=count, photos=3, compared=count,
-        corrected=[fix] * corrected, disagree=[fix.model_copy(update={"fixed_px": None})] * disagree, volume_ratio=ratio,
+        corrected=[fix] * corrected, disagree=[fix.model_copy(update={"fixed_px": None})] * disagree,
+        picked=[fix.model_copy(update={"chosen": 0})] * picked, volume_ratio=ratio,
     )
 
 
@@ -420,3 +424,32 @@ def test_replacing_a_photo_drops_its_size_check_and_the_store_keeps_one(tmp_path
     store.set_photo(load.load_id, 1, SetPhoto(session_id="one", count=10))
 
     assert store.get(load.load_id).sets[0].sizes is None
+
+
+def test_a_size_a_person_chose_counts_towards_the_checked_volume() -> None:
+    sets = [_set(1, photo=10, volume=100.0), _set(2, photo=20, volume=200.0)]
+    sets[1].sizes = _sizes("s2", 20, picked=2, ratio=1.1)
+
+    report = summarize_load(_load(sets))
+
+    second = report.sets[1]
+    assert (second.sizes_picked, second.sizes_corrected, second.sizes_disagree) == (2, 0, 0)
+    assert second.photo_volume_checked_cft == pytest.approx(220.0) and report.volume_size_checked_cft == pytest.approx(220.0)
+
+
+def test_the_store_keeps_the_sizes_a_person_chose_and_the_newest_when_there_are_too_many(tmp_path: Path) -> None:
+    store = LoadStore(tmp_path)
+    load = store.create("A3")
+    picks = [SizePick(session_id="one", x=float(i), y=2.0, diameter_px=100.0 + i) for i in range(600)]
+
+    store.set_size_picks(load.load_id, picks)
+
+    kept = store.get(load.load_id).size_picks
+    assert len(kept) == 500 and kept[0].x == 100.0 and kept[-1].x == 599.0  # the oldest went
+    store.set_size_picks(load.load_id, [])
+    assert store.get(load.load_id).size_picks == []
+
+
+def test_a_chosen_size_must_be_positive() -> None:
+    with pytest.raises(ValueError):
+        SizePick(session_id="one", x=1.0, y=2.0, diameter_px=0.0)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from src.size_consensus import AGREE, FIX, SizeFix, apply_size_fixes, reconcile_sizes
+from src.size_consensus import AGREE, FIX, SizeFix, apply_size_fixes, find_tracks, locate_log, reconcile_sizes
 
 
 def _photo(sizes: list[float], scale: float = 1.0) -> list[tuple[float, float, float]]:
@@ -155,3 +155,112 @@ def test_apply_size_fixes_changes_diameters_only() -> None:
     flag = SizeFix(index=0, x=10.0, y=20.0, diameter_px=100.0)
 
     assert apply_size_fixes(circles, [fix, flag]) == [(10.0, 20.0, 100.0), (30.0, 40.0, 120.0)]
+
+
+# --- the sizes a person chose ------------------------------------------------------------------
+
+
+def _flagged() -> tuple[list, list, list, list[tuple[int, int]]]:
+    """Three photos of a stack in which log 5 reads 202, 230 and 296 px: no vote can pick one."""
+    photos = [_with_log(202.0), _with_log(230.0), _with_log(296.0)]
+    return photos[0], photos[1], photos[2], _identity(6)
+
+
+def test_a_chosen_size_decides_the_log_in_every_photo() -> None:
+    one, two, three, link = _flagged()
+    x, y, _ = two[5]
+
+    results = reconcile_sizes([one, two, three], [link, link], picks=[(1, x, y, 296.0)], labels=[4, 5, 6])
+
+    for r, own in zip(results, (202.0, 230.0, 296.0)):
+        assert not r.disagree and not r.corrected
+        (entry,) = r.picked
+        assert (entry.index, entry.diameter_px, entry.fixed_px) == (5, own, pytest.approx(296.0))
+        assert entry.readings_px == [202.0, 230.0, 296.0] and entry.sets == [4, 5, 6] and entry.chosen == 2
+        assert r.volume_ratio == pytest.approx((296.0**2 + sum(d * d for d in STACK)) / (own**2 + sum(d * d for d in STACK)))
+
+
+def test_a_chosen_size_is_worked_out_in_each_photos_own_pixels() -> None:
+    one = _photo(STACK + [200.0])
+    two = _photo(STACK + [260.0], scale=1.25)  # closer: 25% bigger
+    three = _photo(STACK + [300.0])
+    link = _identity(6)
+    x, y, _ = one[5]
+
+    results = reconcile_sizes([one, two, three], [link, link], picks=[(0, x, y, 200.0)])
+
+    assert [r.picked[0].fixed_px for r in results] == [pytest.approx(200.0), pytest.approx(250.0), pytest.approx(200.0)]
+
+
+def test_a_chosen_size_that_is_none_of_the_readings_is_still_used() -> None:
+    one, two, three, link = _flagged()
+    x, y, _ = one[5]
+
+    results = reconcile_sizes([one, two, three], [link, link], picks=[(0, x, y, 250.0)])
+
+    assert all(r.picked[0].fixed_px == pytest.approx(250.0) and r.picked[0].chosen is None for r in results)
+
+
+def test_a_chosen_size_wins_over_the_vote() -> None:
+    photos = [_with_log(240.0), _with_log(240.0), _with_log(160.0)]  # two photos agree, one reads small
+    link = _identity(6)
+    x, y, _ = photos[2][5]
+
+    voted = reconcile_sizes(photos, [link, link])
+    chosen = reconcile_sizes(photos, [link, link], picks=[(2, x, y, 160.0)])
+
+    assert [len(r.corrected) for r in voted] == [0, 0, 1]
+    assert all(not r.corrected and len(r.picked) == 1 and r.picked[0].fixed_px == pytest.approx(160.0) for r in chosen)
+
+
+def test_a_later_choice_replaces_an_earlier_one_for_the_same_log() -> None:
+    one, two, three, link = _flagged()
+    first, second = one[5], three[5]
+
+    results = reconcile_sizes(
+        [one, two, three], [link, link], picks=[(0, first[0], first[1], 202.0), (2, second[0], second[1], 296.0)]
+    )
+
+    assert all(r.picked[0].fixed_px == pytest.approx(296.0) for r in results)
+
+
+def test_a_choice_whose_log_is_gone_or_alone_is_ignored() -> None:
+    one, two, three, link = _flagged()
+    far = (5000.0, 5000.0)
+
+    nowhere = reconcile_sizes([one, two, three], [link, link], picks=[(1, far[0], far[1], 296.0)])
+    out_of_range = reconcile_sizes([one, two, three], [link, link], picks=[(7, 1.0, 1.0, 296.0), (0, 1.0, 1.0, -5.0)])
+
+    for results in (nowhere, out_of_range):
+        assert all(not r.picked and len(r.disagree) == 1 for r in results)
+
+
+def test_a_choice_on_a_log_seen_in_one_photo_only_is_ignored() -> None:
+    one = _photo(STACK + [200.0])
+    two = _photo(STACK)
+    x, y, _ = one[5]
+
+    results = reconcile_sizes([one, two], [_identity(5)], picks=[(0, x, y, 180.0)])
+
+    assert all(not r.picked and r.volume_ratio == 1.0 for r in results)
+
+
+def test_a_choice_is_found_by_where_its_log_sits_not_by_its_number() -> None:
+    one, two, three, link = _flagged()
+    x, y, _ = two[5]
+    shifted = [one[5]] + one[:5]  # photo one was recounted and the log is now number 0
+    link_shifted = [(0, 5)] + [(i + 1, i) for i in range(5)]
+
+    results = reconcile_sizes([shifted, two, three], [link_shifted, link], picks=[(1, x, y, 230.0)])
+
+    assert results[0].picked[0].index == 0 and results[0].picked[0].fixed_px == pytest.approx(230.0)
+    assert locate_log(two, x + 3.0, y - 2.0, 230.0) == 5 and locate_log(two, x + 500.0, y, 230.0) is None
+
+
+def test_find_tracks_follows_the_same_log_through_the_photos() -> None:
+    photos = [_photo(STACK), _photo(STACK), _photo(STACK)]
+
+    scale, tracks = find_tracks(photos, [_identity(5), _identity(5)])
+
+    assert scale == [pytest.approx(1.0)] * 3
+    assert sorted(tracks) == [[(0, i), (1, i), (2, i)] for i in range(5)]

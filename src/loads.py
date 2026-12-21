@@ -32,6 +32,7 @@ from src.photo_quality import PhotoCheck
 from src.size_consensus import SizeFix
 
 MAX_SETS = 200
+MAX_SIZE_PICKS = 500
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
 _PLATE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 -]{0,19}$")
 
@@ -112,12 +113,26 @@ class SizeCheck(BaseModel):
     compared: int  # logs of this photo that were also read in another photo
     corrected: list[SizeFix] = Field(default_factory=list)  # a reading the other photos clearly disagree with
     disagree: list[SizeFix] = Field(default_factory=list)  # the photos disagree and none can be called right
+    picked: list[SizeFix] = Field(default_factory=list)  # logs whose size a person chose from the readings
     volume_ratio: float = 1.0  # this photo's volume with the corrections, as a share of its own
     overlay: Optional[str] = None  # this photo with the checked logs marked, relative to the outputs folder
 
     def applies_to(self, photo: SetPhoto) -> bool:
         """Still describes this photo (it was not replaced or recounted since)."""
         return self.session_id == photo.session_id and self.count == photo.count
+
+
+class SizePick(BaseModel):
+    """The size a person chose for a log the photos disagreed about.
+
+    The log is found by where it sat in its photo (``x``, ``y``), not by its number, so the pick
+    survives a photo being recounted; the size holds for that log in every photo of the load.
+    """
+
+    session_id: str = Field(pattern=r"^[A-Za-z0-9_.-]+$")  # the photo the pick was made on
+    x: float
+    y: float
+    diameter_px: float = Field(gt=0.0)  # the chosen size, in that photo's pixels
 
 
 class LoadSet(BaseModel):
@@ -139,6 +154,7 @@ class Load(BaseModel):
     notes: str = Field(default="", max_length=500)
     created_at: str
     sets: list[LoadSet] = Field(default_factory=list)
+    size_picks: list[SizePick] = Field(default_factory=list, max_length=MAX_SIZE_PICKS)  # oldest first; a later pick wins
 
 
 class SetResult(BaseModel):
@@ -163,6 +179,7 @@ class SetResult(BaseModel):
     # The size check against the other photos (see SizeCheck): None when there was nothing to compare with.
     sizes_corrected: Optional[int] = None  # logs whose size the other photos clearly disagree with
     sizes_disagree: Optional[int] = None  # logs whose size the photos disagree about, none clearly right
+    sizes_picked: Optional[int] = None  # logs whose size a person chose
     photo_volume_checked_cft: Optional[float] = None  # this photo's volume with the corrections; only when some were made
     message: str = ""
 
@@ -200,14 +217,17 @@ def _size_fields(item: LoadSet) -> dict:
     return {
         "sizes_corrected": len(sizes.corrected),
         "sizes_disagree": len(sizes.disagree),
+        "sizes_picked": len(sizes.picked),
         "photo_volume_checked_cft": _checked_volume(item),
     }
 
 
 def _checked_volume(item: LoadSet) -> Optional[float]:
-    """The photo's volume with the clear size misreads corrected; ``None`` when none were made."""
+    """The photo's volume with the sizes corrected or chosen; ``None`` when none were."""
     sizes, photo = item.sizes, item.photo
-    if photo is None or photo.volume_cft is None or sizes is None or not sizes.applies_to(photo) or not sizes.corrected:
+    if photo is None or photo.volume_cft is None or sizes is None or not sizes.applies_to(photo):
+        return None
+    if not (sizes.corrected or sizes.picked):
         return None
     return round(photo.volume_cft * sizes.volume_ratio, 3)
 
@@ -539,6 +559,14 @@ class LoadStore:
     def set_sizes(self, load_id: str, index: int, sizes: Optional[SizeCheck]) -> Load:
         """Store (or clear) how this set's photo sizes compared with the other photos of the load."""
         return self._update_set(load_id, index, lambda item: setattr(item, "sizes", sizes))
+
+    def set_size_picks(self, load_id: str, picks: list[SizePick]) -> Load:
+        """Replace the sizes a person chose for the load's flagged logs (the newest MAX_SIZE_PICKS are kept)."""
+        with self._lock:
+            load = self.get(load_id)
+            load.size_picks = list(picks)[-MAX_SIZE_PICKS:]
+            self._write(load)
+            return load
 
     def update_photo_by_session(
         self, session_id: str, count: int, volume_cft: Optional[float], checked: bool

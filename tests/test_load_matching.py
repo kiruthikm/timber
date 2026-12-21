@@ -10,8 +10,8 @@ import numpy as np
 import pytest
 
 from src import load_matching
-from src.load_matching import refresh_load_matches, session_circles
-from src.loads import LoadStore, SetPhoto
+from src.load_matching import choose_size, refresh_load_matches, session_circles
+from src.loads import LoadStore, SetNotFound, SetPhoto, summarize_load
 from src.schemas import RearAuditConfig
 
 
@@ -335,3 +335,123 @@ def test_a_stored_match_without_its_pairs_is_matched_again(tmp_path: Path, monke
     refreshed = refresh_load_matches(store, load_id, tmp_path, RearAuditConfig())
 
     assert len(calls) == 1 and len(refreshed.sets[1].match.pairs) == len(base)
+
+
+# --- choosing the size of a log the photos disagree about ----------------------------------------
+
+
+def _flagged_load(tmp_path: Path):
+    """Three photos in which log 7 reads 100%, 80% and 125% of its size, so no vote can decide it."""
+    base = _stack(4)
+    store, load_id, _ = _three_photos(tmp_path, {7: base[7][2] * 0.8}, {7: base[7][2] * 1.25})
+    return store, load_id, base, refresh_load_matches(store, load_id, tmp_path, RearAuditConfig())
+
+
+def test_a_flagged_log_has_a_picture_of_each_reading_drawn_on_it(tmp_path: Path) -> None:
+    store, load_id, base, load = _flagged_load(tmp_path)
+
+    (flag,) = load.sets[1].sizes.disagree
+    assert flag.index == 7 and flag.sets == [1, 2, 3] and len(flag.readings_px) == 3
+    strip = cv2.imread(str(tmp_path / flag.picture))
+    assert flag.picture == "snapshots/photo_two_size_7.jpg" and strip is not None and strip.shape[0] == 300
+    assert strip.shape[1] == 3 * 300 + 2 * 6  # one tile for each photo's reading
+
+
+def test_choosing_a_reading_decides_the_log_in_every_photo(tmp_path: Path) -> None:
+    store, load_id, base, load = _flagged_load(tmp_path)
+    size = base[7][2]
+
+    chosen = choose_size(store, load_id, tmp_path, 2, 7, 0)  # set 1's reading, the full size, chosen on set 2's photo
+
+    assert [len(s.sizes.disagree) for s in chosen.sets] == [0, 0, 0]
+    for item in chosen.sets:
+        (entry,) = item.sizes.picked
+        assert entry.index == 7 and entry.chosen == 0 and entry.fixed_px == pytest.approx(size, rel=1e-3)
+        assert entry.picture and (tmp_path / entry.picture).is_file()
+    (pick,) = store.get(load_id).size_picks
+    assert pick.session_id == "photo_two" and pick.diameter_px == pytest.approx(size, rel=1e-3)
+    # Photos one and three read this log differently from the choice, so their volume changes; photo two's own was 80%.
+    ratios = [item.sizes.volume_ratio for item in chosen.sets]
+    assert ratios[0] == pytest.approx(1.0, rel=1e-3) and ratios[1] > 1.0 and ratios[2] < 1.0
+    report = summarize_load(store.get(load_id))
+    assert all(r.sizes_picked == 1 and r.sizes_disagree == 0 for r in report.sets)
+    assert report.sets[1].photo_volume_checked_cft > 200.0 and report.volume_size_checked_cft < 300.0
+
+
+def test_a_choice_made_on_one_photo_can_be_changed_or_undone_from_another(tmp_path: Path) -> None:
+    store, load_id, base, load = _flagged_load(tmp_path)
+    choose_size(store, load_id, tmp_path, 2, 7, 0)
+
+    changed = choose_size(store, load_id, tmp_path, 3, 7, 2)  # the third photo's reading instead
+
+    assert len(store.get(load_id).size_picks) == 1 and store.get(load_id).size_picks[0].session_id == "photo_three"
+    assert [item.sizes.picked[0].chosen for item in changed.sets] == [2, 2, 2]
+    undone = choose_size(store, load_id, tmp_path, 1, 7, None)  # taken back from the first photo
+    assert store.get(load_id).size_picks == []
+    assert [len(item.sizes.disagree) for item in undone.sets] == [1, 1, 1] and not any(i.sizes.picked for i in undone.sets)
+
+
+def test_a_choice_survives_a_refresh_and_a_recount_of_the_photo(tmp_path: Path) -> None:
+    store, load_id, base, load = _flagged_load(tmp_path)
+    choose_size(store, load_id, tmp_path, 2, 7, 1)
+
+    again = refresh_load_matches(store, load_id, tmp_path, RearAuditConfig())
+    assert [len(i.sizes.picked) for i in again.sets] == [1, 1, 1]
+
+    # A person removes another log from photo two and saves: the logs after it are renumbered, and the
+    # choice stays on its own log because it is kept by where the log sits.
+    marks = [(x, y, d * (0.8 if i == 7 else 1.0)) for i, (x, y, d) in enumerate(base)]
+    del marks[3]
+    _write_checked(tmp_path, "photo_two", marks)
+    store.update_photo_by_session("photo_two", len(marks), None, checked=True)
+    recounted = refresh_load_matches(store, load_id, tmp_path, RearAuditConfig())
+
+    assert [len(i.sizes.picked) for i in recounted.sets] == [1, 1, 1]
+    assert recounted.sets[1].sizes.picked[0].index == 6  # log 7 is now number 6 in photo two
+
+
+def test_a_choice_that_makes_no_sense_is_refused(tmp_path: Path) -> None:
+    store, load_id, base, load = _flagged_load(tmp_path)
+
+    with pytest.raises(ValueError, match="no such reading"):
+        choose_size(store, load_id, tmp_path, 2, 7, 3)
+    with pytest.raises(ValueError, match="no size to choose"):
+        choose_size(store, load_id, tmp_path, 2, 3, 0)  # log 3 agrees in every photo
+    with pytest.raises(SetNotFound):
+        choose_size(store, load_id, tmp_path, 9, 7, 0)
+    assert store.get(load_id).size_picks == []
+
+
+def test_a_photo_with_no_size_check_has_nothing_to_choose(tmp_path: Path) -> None:
+    first, second = _stack(4), _stack(5)
+    for session, circles in (("photo_one", first), ("photo_two", second)):
+        _write_report(tmp_path, session, circles)
+    store, load_id = _load_with_two_photos(tmp_path, first, second)
+
+    with pytest.raises(ValueError, match="not been checked"):
+        choose_size(store, load_id, tmp_path, 2, 0, 0)
+
+
+def test_a_choice_for_a_photo_that_was_replaced_is_ignored(tmp_path: Path) -> None:
+    store, load_id, base, load = _flagged_load(tmp_path)
+    choose_size(store, load_id, tmp_path, 2, 7, 1)
+    _write_report(tmp_path, "photo_two_again", [(x, y, d * (0.8 if i == 7 else 1.0)) for i, (x, y, d) in enumerate(base)])
+    _write_source(tmp_path, "photo_two_again")
+
+    store.set_photo(load_id, 2, SetPhoto(session_id="photo_two_again", count=len(base), volume_cft=200.0))
+    refreshed = refresh_load_matches(store, load_id, tmp_path, RearAuditConfig())
+
+    assert not any(item.sizes.picked for item in refreshed.sets)  # the choice was made on a photo no longer in the load
+    assert [len(item.sizes.disagree) for item in refreshed.sets] == [1, 1, 1]
+
+
+def test_the_strips_follow_the_choice(tmp_path: Path) -> None:
+    store, load_id, base, load = _flagged_load(tmp_path)
+    before = (tmp_path / load.sets[1].sizes.disagree[0].picture).read_bytes()
+
+    chosen = choose_size(store, load_id, tmp_path, 2, 7, 1)
+    after = (tmp_path / chosen.sets[1].sizes.picked[0].picture).read_bytes()
+    undone = choose_size(store, load_id, tmp_path, 2, 7, None)
+
+    assert before != after  # the chosen reading is drawn in green and labelled
+    assert (tmp_path / undone.sets[1].sizes.disagree[0].picture).read_bytes() == before
