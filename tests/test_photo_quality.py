@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 import pytest
 
-from src.photo_quality import PhotoCheck, check_photo, sharpness, verdict
+from src.photo_quality import PhotoCheck, check_photo, scene_brightness, scene_roi, sharpness, verdict
 from src.reference_board import BoardScale, MarkerReading
 
 
@@ -69,6 +69,28 @@ def test_a_dark_photo_is_to_be_retaken_for_darkness_not_blur() -> None:
     checks = check_photo(dark, circles)
 
     assert _codes(checks) == ["too_dark"] and checks[0].severity == "retake"
+
+
+def test_scene_roi_is_the_truck_bed_of_a_large_photo_and_the_whole_of_a_small_one() -> None:
+    assert scene_roi(3060, 4080) == (734, 612, 3672, 2570)
+    assert scene_roi(480, 640) == (0, 0, 640, 480)
+
+
+def test_scene_brightness_reads_the_bed_region_and_ignores_a_bright_sky() -> None:
+    image = np.full((1800, 2400, 3), 40, dtype=np.uint8)
+    image[:300] = 250  # sky above the region the finders search
+    assert scene_brightness(image) == pytest.approx(40.0, abs=1.0)
+    assert scene_brightness((image * 0.5).astype(np.uint8)) == pytest.approx(20.0, abs=1.0)
+
+
+def test_a_photo_with_no_stack_found_is_called_too_dark_only_when_it_is_dark_all_over() -> None:
+    image, _ = _stack_photo()
+
+    assert check_photo(image, []) == []  # bright, nothing to say
+    checks = check_photo((image * 0.1).astype(np.uint8), [])
+
+    assert _codes(checks) == ["too_dark"] and checks[0].severity == "retake"
+    assert "too dark to see the log ends" in checks[0].message
 
 
 def test_glare_is_a_note_not_a_reason_to_retake() -> None:

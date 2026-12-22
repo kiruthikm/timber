@@ -100,6 +100,13 @@ rear_audit:
   # Fit to tape-measured loads by scripts/calibrate_volume.py; 1.0 and null mean not calibrated yet.
   volume_correction_factor: 1.0
   volume_error_pct: null       # typical error of a total, shown as a range on the page
+  # A dim photo (median grey of the truck-bed region under 66) is brightened before the circle
+  # finders run, whose edge limits are fixed grey levels. Bright enough photos are not touched.
+  lift_dim_photos: true
+  # Run the circle finders on the photo, a mirrored copy and a half-size copy, and keep a circle
+  # only when two of the three agree. About 3x slower; only for photos 2400 px or more on the short side.
+  consensus_vote: true
+  consensus_max_spread: 3      # "count unstable" note when the three runs differ by more logs than this
 
 loads:
   # A set (one round of loading) is flagged when the bay-camera count and the phone-photo count

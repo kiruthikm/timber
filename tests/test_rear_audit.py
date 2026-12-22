@@ -16,14 +16,19 @@ from PIL import Image
 from src.detector import DetectionOutput, TimberDetector
 from src.rear_audit import (
     RearAuditPipeline,
+    _EXPOSURE_FLOOR_GREY,
+    _EXPOSURE_MAX_GAIN,
     _LogCandidate,
     _Outline,
     _RESCUE_STARTS,
+    _lift_exposure,
     _looks_like_log_stack,
+    _vote_circles,
     _polish_outline,
     _free_space_seeds,
     _is_overlapping_candidate,
     _prepare_snap_image,
+    _rim_edge_cover,
     _snap_outline,
     load_image_bgr,
 )
@@ -546,6 +551,299 @@ def test_rear_audit_hybrid_fallback_detects_circles_when_primary_empty(tmp_path:
         + report.metadata["detection_method"]["contour"]
     ) == report.total_count
     assert report.annotated_image_path is not None and Path(report.annotated_image_path).exists()
+
+
+def _crisp_circles_scene() -> tuple[np.ndarray, int, int]:
+    """Four crisp lit log ends on a dark photo: the shape finders have no trouble with them."""
+    h, w = 400, 500
+    img = np.full((h, w, 3), 30, dtype=np.uint8)
+    for cx, cy, r in ((120, 180, 35), (250, 180, 35), (380, 180, 35), (250, 300, 18)):
+        cv2.circle(img, (cx, cy), r, (120, 165, 205), -1)
+        cv2.circle(img, (cx, cy), r, (35, 50, 75), 2)
+    return img, h, w
+
+
+def test_shape_found_circles_report_how_much_of_their_rim_is_clear(tmp_path: Path) -> None:
+    """Hough/contour/rescue circles have no confidence, so they carry the share of rim on a clear edge."""
+    img, h, w = _crisp_circles_scene()
+    img_path = tmp_path / "rim_cover.jpg"
+    assert cv2.imwrite(str(img_path), img)
+
+    cfg = AppConfig()
+    cfg.rear_audit.min_area_px = 400
+    pipeline = RearAuditPipeline(
+        config=cfg,
+        detector=_MockRearDetector(DetectionOutput.empty(h, w)),  # type: ignore[arg-type]
+        enable_hybrid_fallback=True,
+    )
+    report = pipeline.audit_image(img_path, output_dir=tmp_path / "out", session_id="rim_cover")
+
+    assert report.total_count >= 3
+    assert all(log.confidence is None for log in report.logs)  # a rim measure is not a probability
+    covers = [log.rim_edge_cover for log in report.logs]
+    assert all(cover is not None and 0.0 <= cover <= 1.0 for cover in covers)
+    assert min(covers) >= 0.5  # crisp, round rims count as clear
+
+    # The measure is only reported: the count and the sizes are what they were without it.
+    saved = json.loads(Path(report.report_path).read_text(encoding="utf-8"))
+    assert [log["rim_edge_cover"] for log in saved["logs"]] == covers
+
+
+def test_model_detections_keep_their_confidence_and_are_not_given_a_rim_measure(tmp_path: Path) -> None:
+    """A model detection has a real confidence; the rim measure is for shape-found circles only."""
+    h, w = 300, 400
+    img = np.full((h, w, 3), 40, dtype=np.uint8)
+    img_path = tmp_path / "model_only.jpg"
+    assert cv2.imwrite(str(img_path), img)
+    specs = [(100, 120, 30, 0.9), (200, 120, 30, 0.88), (300, 120, 30, 0.85)]
+    masks = np.zeros((len(specs), h, w), dtype=bool)
+    boxes = np.zeros((len(specs), 4), dtype=np.float32)
+    for i, (cx, cy, r, _) in enumerate(specs):
+        canvas = np.zeros((h, w), dtype=np.uint8)
+        cv2.circle(canvas, (cx, cy), r, 1, -1)
+        masks[i] = canvas.astype(bool)
+        boxes[i] = [cx - r, cy - r, cx + r, cy + r]
+    output = DetectionOutput(
+        masks=masks,
+        boxes_xyxy=boxes,
+        confidences=np.array([s[3] for s in specs], dtype=np.float32),
+        class_ids=np.zeros((len(specs),), dtype=int),
+        class_names=["round log end"] * len(specs),
+        roles=["rear_log_end"] * len(specs),
+    )
+    pipeline = RearAuditPipeline(
+        config=AppConfig(),
+        detector=_MockRearDetector(output),  # type: ignore[arg-type]
+        enable_hybrid_fallback=False,
+    )
+    report = pipeline.audit_image(img_path, output_dir=tmp_path / "out", session_id="model_only")
+
+    assert report.total_count == 3
+    assert all(log.confidence is not None for log in report.logs)
+    assert all(log.rim_edge_cover is None for log in report.logs)
+
+
+def test_a_circle_off_the_rim_scores_lower_than_one_on_it() -> None:
+    """_rim_edge_cover: a circle on a log's rim reads clear; one well inside it (an inner ring) does not."""
+    img = np.full((400, 400, 3), 30, dtype=np.uint8)
+    cv2.circle(img, (200, 200), 100, (120, 165, 205), -1)
+    smooth = cv2.GaussianBlur(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (0, 0), 2.0).astype(np.float32)
+    on_rim = _rim_edge_cover(smooth, 2.0, 200.0, 200.0, 100.0)
+    inside = _rim_edge_cover(smooth, 2.0, 200.0, 200.0, 70.0)  # 30% too small: no edge within reach
+    assert on_rim >= 0.9
+    assert inside <= 0.1
+
+
+def _grey(level: int, h: int = 300, w: int = 400) -> np.ndarray:
+    return np.full((h, w, 3), level, dtype=np.uint8)
+
+
+def test_a_dim_photo_is_brightened_to_the_floor_and_a_bright_one_is_left_alone() -> None:
+    bright = _grey(100)
+    same, gain = _lift_exposure(bright)
+    assert same is bright and gain == 1.0  # not even copied
+
+    dim = _grey(33)
+    lifted, gain = _lift_exposure(dim)
+    assert gain == pytest.approx(_EXPOSURE_FLOOR_GREY / 33)
+    assert lifted is not dim and int(np.median(lifted)) == int(_EXPOSURE_FLOOR_GREY)
+    assert int(dim.max()) == 33  # the photo that was passed in is not changed
+
+    assert _lift_exposure(_grey(5))[1] == _EXPOSURE_MAX_GAIN  # capped: more only amplifies noise
+    black = _grey(0)
+    same, gain = _lift_exposure(black)
+    assert same is black and gain == 1.0  # nothing to lift
+
+
+def _daylight_scene() -> tuple[np.ndarray, int, int]:
+    """Four lit log ends on a mid-grey photo that is bright enough to need no lift."""
+    h, w = 400, 500
+    img = np.full((h, w, 3), 90, dtype=np.uint8)
+    for cx, cy, r in ((120, 180, 35), (250, 180, 35), (380, 180, 35), (250, 300, 18)):
+        cv2.circle(img, (cx, cy), r, (120, 165, 205), -1)
+        cv2.circle(img, (cx, cy), r, (35, 50, 75), 2)
+    return img, h, w
+
+
+def _audit_scene(tmp_path: Path, img: np.ndarray, name: str, **rear_cfg):
+    h, w = img.shape[:2]
+    path = tmp_path / f"{name}.png"  # lossless, so the copies differ only in light
+    assert cv2.imwrite(str(path), img)
+    cfg = AppConfig()
+    cfg.rear_audit.min_area_px = 400
+    for key, value in rear_cfg.items():
+        setattr(cfg.rear_audit, key, value)
+    pipeline = RearAuditPipeline(
+        config=cfg,
+        detector=_MockRearDetector(DetectionOutput.empty(h, w)),  # type: ignore[arg-type]
+        enable_hybrid_fallback=True,
+    )
+    return pipeline.audit_image(path, output_dir=tmp_path / "out", session_id=name)
+
+
+def test_a_dim_copy_of_a_photo_is_counted_like_the_photo_and_says_how_much_it_was_lifted(tmp_path: Path) -> None:
+    img, _, _ = _daylight_scene()
+    # These crisp painted circles survive until about 15% light, far below real logs (the real
+    # sample photos lose logs at 60%); at 15% the unlifted finders see nothing at all.
+    dim = (img.astype(np.float32) * 0.15).astype(np.uint8)
+
+    good = _audit_scene(tmp_path, img, "good")
+    lifted = _audit_scene(tmp_path, dim, "dim")
+    unlifted = _audit_scene(tmp_path, dim, "dim_off", lift_dim_photos=False)
+
+    assert good.metadata["exposure_gain"] == 1.0  # bright enough: untouched
+    assert lifted.metadata["exposure_gain"] == _EXPOSURE_MAX_GAIN  # 66 / 13.5 is more than the cap allows
+    assert good.total_count >= 3
+    assert lifted.total_count == good.total_count
+    assert unlifted.metadata["exposure_gain"] == 1.0
+    assert unlifted.total_count < good.total_count  # the failure the lift is for
+
+
+def _candidate(x: float, y: float, d: float = 100.0, method: str = "hough") -> _LogCandidate:
+    return _LogCandidate((x, y), d, 0.9, math.pi * (d / 2) ** 2, 0.45, method)  # type: ignore[arg-type]
+
+
+def test_a_circle_is_kept_when_two_of_three_runs_draw_it() -> None:
+    a, b, only_photo = _candidate(100, 100), _candidate(300, 100), _candidate(500, 100)
+    photo = [a, b, only_photo]
+    mirror = [_candidate(104, 98), _candidate(297, 102), _candidate(700, 100)]
+    half = [_candidate(98, 101, 96), _candidate(702, 99, 104)]
+
+    kept, stats = _vote_circles([photo, mirror, half])
+
+    # Agreed circles keep the photo's own run (same object), one only the photo drew is dropped,
+    # and one the two copies agree on is added at their median position and size.
+    assert kept[0] is a and kept[1] is b
+    assert only_photo not in kept
+    assert len(kept) == 3
+    added = kept[2]
+    assert added.center_xy == pytest.approx((701.0, 99.5)) and added.diameter_px == pytest.approx(102.0)
+    assert added.mask is None and added.rim_edge_cover is None
+    assert stats == {"kept": 3, "dropped": 1, "added": 1}
+
+
+def test_two_circles_of_one_run_are_never_voted_into_one_log() -> None:
+    near = [_candidate(100, 100), _candidate(150, 100, 60)]  # one run, two circles close together
+    kept, stats = _vote_circles([near, [_candidate(101, 100)], [_candidate(100, 101)]])
+
+    assert len(kept) == 1 and kept[0] is near[0]
+    assert stats["dropped"] == 1  # the second circle has no vote from any other run
+
+
+def test_a_circle_the_copies_agree_on_is_not_added_on_top_of_a_kept_one() -> None:
+    a = _candidate(100, 100)
+    overlapping = _candidate(170, 100)  # centres 70 apart, under 0.8 of the two radii (80): the same log twice
+    kept, stats = _vote_circles([[a], [_candidate(100, 100), overlapping], [_candidate(101, 100), overlapping]])
+
+    assert kept == [a] and stats == {"kept": 1, "dropped": 1, "added": 0}
+
+
+def _vote_pipeline(tmp_path: Path, monkeypatch, runs: list[list[_LogCandidate]]) -> RearAuditPipeline:
+    """A pipeline whose finders return ``runs`` in order: the photo, its mirror image, its half-size copy."""
+    monkeypatch.setattr("src.rear_audit._VOTE_MIN_SHORT_SIDE", 100)  # the synthetic photos are small
+    cfg = AppConfig()
+    pipeline = RearAuditPipeline(
+        config=cfg,
+        detector=_MockRearDetector(DetectionOutput.empty(300, 400)),  # type: ignore[arg-type]
+        enable_hybrid_fallback=True,
+    )
+    queue = list(runs)
+
+    def fake(image_bgr, primary_candidates):  # noqa: ANN001
+        pipeline.circles_refined, pipeline.circles_settled = 99, 99  # what a variant run leaves behind
+        return queue.pop(0), True
+
+    monkeypatch.setattr(pipeline, "_augment_with_fallback", fake)
+    return pipeline
+
+
+def _grid(d: float = 40.0) -> list[_LogCandidate]:
+    return [_candidate(60.0 + 90.0 * i, 60.0 + 80.0 * j, d) for j in range(3) for i in range(4)]
+
+
+def _mirrored(circles: list[_LogCandidate], width: int) -> list[_LogCandidate]:
+    return [replace(c, center_xy=(width - 1 - c.center_xy[0], c.center_xy[1])) for c in circles]
+
+
+def _halved(circles: list[_LogCandidate]) -> list[_LogCandidate]:
+    return [
+        replace(c, center_xy=((c.center_xy[0] - 0.5) / 2, (c.center_xy[1] - 0.5) / 2), diameter_px=c.diameter_px / 2)
+        for c in circles
+    ]
+
+
+def test_the_variant_runs_are_mapped_back_into_the_photo_before_they_vote(tmp_path: Path, monkeypatch) -> None:
+    photo = _grid()
+    pipeline = _vote_pipeline(tmp_path, monkeypatch, [_mirrored(photo, 400), _halved(photo)])
+    pipeline.circles_refined, pipeline.circles_settled = 7, 3
+
+    kept = pipeline._vote_over_variants(_grey(60, 300, 400), photo)
+
+    assert len(kept) == 12 and all(k is p for k, p in zip(kept, photo))  # every circle agreed on
+    assert pipeline.consensus == {
+        "applied": True, "run_counts": [12, 12, 12], "spread": 0, "kept": 12, "dropped": 0, "added": 0,
+    }
+    assert (pipeline.circles_refined, pipeline.circles_settled) == (7, 3)  # the photo's own run is what is reported
+
+
+def test_a_vote_that_would_drop_most_of_the_photos_circles_is_not_trusted(tmp_path: Path, monkeypatch) -> None:
+    photo = _grid()
+    pipeline = _vote_pipeline(tmp_path, monkeypatch, [[], []])  # both copies find nothing
+
+    kept = pipeline._vote_over_variants(_grey(60, 300, 400), photo)
+
+    assert kept is photo
+    assert pipeline.consensus["applied"] is False and pipeline.consensus["run_counts"] == [12, 0, 0]
+
+
+def test_the_report_says_when_the_runs_disagree_and_the_vote_is_in_the_metadata(tmp_path: Path, monkeypatch) -> None:
+    photo = _grid()
+    # The mirror run finds only half the logs, so the three counts differ by 6.
+    runs = [photo, _mirrored(photo[:6], 400), _halved(photo)]
+    pipeline = _vote_pipeline(tmp_path, monkeypatch, runs)
+    path = tmp_path / "unstable.png"
+    assert cv2.imwrite(str(path), _grey(120, 300, 400))
+
+    report = pipeline.audit_image(path, output_dir=tmp_path / "out", session_id="unstable", allow_non_stack=True)
+
+    consensus = report.metadata["consensus"]
+    assert consensus["run_counts"] == [12, 6, 12] and consensus["spread"] == 6 and consensus["applied"] is True
+    assert report.total_count == 12  # photo and half-size copy agree on all twelve
+    unstable = [c for c in report.metadata["photo_checks"] if c["code"] == "count_unstable"]
+    assert len(unstable) == 1 and unstable[0]["severity"] == "note" and "12, 6 and 12" in unstable[0]["message"]
+
+
+def test_small_photos_and_switched_off_votes_run_the_finders_once(tmp_path: Path) -> None:
+    img, _, _ = _crisp_circles_scene()  # 500 x 400: under the size the vote needs
+
+    small = _audit_scene(tmp_path, img, "small")
+    off = _audit_scene(tmp_path, img, "off", consensus_vote=False)
+
+    assert small.metadata["consensus"] is None and off.metadata["consensus"] is None
+
+
+@pytest.mark.parametrize("given", [None, "truck_a.jpg"])
+def test_the_report_names_the_upload_not_the_temporary_copy(tmp_path: Path, given: str | None) -> None:
+    """source_name replaces the path of the file that was read; without it the path is recorded as before."""
+    img, h, w = _crisp_circles_scene()
+    temp_copy = tmp_path / "timber_rear_xyz" / "upload.jpg"
+    temp_copy.parent.mkdir()
+    assert cv2.imwrite(str(temp_copy), img)
+    cfg = AppConfig()
+    cfg.rear_audit.min_area_px = 400
+    pipeline = RearAuditPipeline(
+        config=cfg,
+        detector=_MockRearDetector(DetectionOutput.empty(h, w)),  # type: ignore[arg-type]
+        enable_hybrid_fallback=True,
+    )
+    report = pipeline.audit_image(
+        temp_copy, output_dir=tmp_path / "out", session_id="named", source_name=given
+    )
+
+    expected = given if given else str(temp_copy)
+    assert report.source_file == expected
+    saved = json.loads(Path(report.report_path).read_text(encoding="utf-8"))
+    assert saved["source_file"] == expected
 
 
 def test_rear_audit_extract_masks_and_export_yolo_seg(tmp_path: Path) -> None:

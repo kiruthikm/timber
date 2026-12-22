@@ -577,6 +577,7 @@ def create_app(
                     outputs_root,
                     resolved_session,
                     force,
+                    source_name=safe_name,  # the upload's name, not the temp copy's path
                 )
             except (FileNotFoundError, ValueError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -237,7 +237,8 @@ const picture = (src, alt) => el("a", {href: src, target: "_blank"}, el("img", {
 
 // What to fix in a photo (blur, darkness, cut-off stack, no board), from the server's photo checks.
 const CHECK_LABELS = {blurry: "blurry", too_dark: "too dark", stack_cut_off: "stack cut off", board_missing: "no board",
-  board_tilted: "board tilted", glare: "glare", low_resolution: "low resolution", logs_small: "logs small"};
+  board_tilted: "board tilted", glare: "glare", low_resolution: "low resolution", logs_small: "logs small",
+  count_unstable: "count unstable"};
 const needsRetake = (checks) => (checks || []).some((check) => check.severity === "retake");
 function photoChecksNode(checks) {
   const retake = (checks || []).filter((check) => check.severity === "retake");

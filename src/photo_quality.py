@@ -35,6 +35,14 @@ EDGE_MARGIN = 0.25  # a log end this close to the photo edge (in diameters) mean
 MIN_LOG_PX = 60.0  # logs narrower than this are too small to size well
 MIN_SIDE_PX = 1200  # shortest side of the photo
 MIN_BOARD_SIDE_RATIO = 0.85  # shortest / longest side of a marker; below this the board is turned away
+# The truck-bed region of a large photo, as (left, top, right, bottom) shares of the photo: away
+# from the sky above and the floor glare below. The log finders search it, and the scene
+# brightness is read from it, so both look at the same pixels.
+SCENE_ROI = (0.18, 0.20, 0.90, 0.84)
+# Median grey level of that region below which a photo with no stack found is called too dark.
+# The sample photos read 69-107 and their copies at 40% light 27-42 (still counted once the
+# exposure is lifted), at 30% 20-32 and at 25% 17-26.
+MIN_SCENE_BRIGHTNESS = 30.0
 
 
 class PhotoCheck(BaseModel):
@@ -44,6 +52,37 @@ class PhotoCheck(BaseModel):
     severity: Literal["retake", "note"]
     message: str
     value: Optional[float] = None
+
+
+def scene_roi(height: int, width: int) -> tuple[int, int, int, int]:
+    """The region ``(x1, y1, x2, y2)`` the log finders search when nothing tells them where the stack is.
+
+    A small photo is searched whole; a large one (a phone photo) only in ``SCENE_ROI``.
+    """
+    if max(height, width) >= 1500:
+        left, top, right, bottom = SCENE_ROI
+        return (
+            int(round(left * width)),
+            int(round(top * height)),
+            int(round(right * width)),
+            int(round(bottom * height)),
+        )
+    return 0, 0, width, height
+
+
+def scene_brightness(image_bgr: np.ndarray) -> float:
+    """Median grey level (0-255) over the truck-bed region, found without knowing where any log is.
+
+    The median, not the mean, so a patch of bright sky or glare does not hide a dark stack.
+    The region is sampled on a coarse grid, which is plenty for a median and fast on 12 MP photos.
+    """
+    height, width = image_bgr.shape[:2]
+    x1, y1, x2, y2 = scene_roi(height, width)
+    step = max(1, int(round(max(x2 - x1, y2 - y1) / 600.0)))
+    patch = image_bgr[y1:y2:step, x1:x2:step]
+    if patch.size == 0:
+        return 0.0
+    return float(np.median(cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)))
 
 
 def _stack_box(circles: np.ndarray) -> tuple[float, float, float, float]:
@@ -130,6 +169,19 @@ def check_photo(
                     )
                 )
 
+    if len(circles) == 0:
+        # With no stack found there is no stack to measure, but a photo that is dark all over
+        # is the likely reason, and the person should hear that and not only "no stack".
+        scene = scene_brightness(image_bgr)
+        if scene < MIN_SCENE_BRIGHTNESS:
+            checks.append(
+                PhotoCheck(
+                    code="too_dark", severity="retake", value=round(scene, 1),
+                    message="The photo is too dark to see the log ends. Use more light or the phone's flash, "
+                    "or photograph it from the lit side.",
+                )
+            )
+
     if len(circles) > 0:
         arr = np.asarray(circles, dtype=float).reshape(-1, 3)
         x0, y0, x1, y1 = _stack_box(arr)
@@ -195,4 +247,12 @@ def verdict(checks: Sequence[PhotoCheck]) -> Literal["retake", "ok"]:
     return "retake" if any(c.severity == "retake" for c in checks) else "ok"
 
 
-__all__ = ["PhotoCheck", "check_photo", "sharpness", "verdict", "MIN_SHARPNESS"]
+__all__ = [
+    "PhotoCheck",
+    "check_photo",
+    "scene_brightness",
+    "scene_roi",
+    "sharpness",
+    "verdict",
+    "MIN_SHARPNESS",
+]

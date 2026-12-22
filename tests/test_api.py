@@ -228,6 +228,9 @@ def test_analyze_rear_image_endpoint_and_static_outputs(tmp_path: Path) -> None:
         report_resp = client.get(data["output_urls"]["report"])
         assert report_resp.status_code == 200
         assert report_resp.json()["session_id"] == "api_rear_test"
+        # The saved report names the upload, not the temporary copy the audit read.
+        assert report_resp.json()["source_file"] == "rear_sample.jpg"
+        assert data["source_file"] == "rear_sample.jpg"
 
 
 def test_analyze_video_endpoint_and_static_outputs(tmp_path: Path) -> None:

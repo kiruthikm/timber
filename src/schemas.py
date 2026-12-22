@@ -51,6 +51,12 @@ class RearLogRecord(BaseModel):
     size_flag: Optional[SizeFlag] = None
     # Set only for detections made by the model; shape-finding has no real confidence.
     confidence: Optional[float] = None
+    # Share (0-1) of the circle's rim that lies on a clear edge in the full-size photo. Set for
+    # circles found by shape (Hough, contour, rescue), which have no model confidence. It is a
+    # measure of how well the circle sits on a visible rim, not a probability that it is a log:
+    # 0.5 or more is a clear rim; a low value is a circle worth a look, such as one drawn on a
+    # ring inside a log or on a recessed one.
+    rim_edge_cover: Optional[float] = None
     # Quarter-girth volume. A floor log has no outline, so it uses the median diameter.
     volume_cft: Optional[float] = None
 
@@ -166,6 +172,16 @@ class RearAuditConfig(BaseModel):
     # and the typical error left over, which the page shows as a range around the total.
     volume_correction_factor: float = Field(default=1.0, gt=0.0, le=5.0)
     volume_error_pct: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    # A dim photo is brightened (a straight gain on the whole photo) before the log finders see it,
+    # because their edge limits are fixed grey levels. A photo that is bright enough is not touched.
+    lift_dim_photos: bool = True
+    # The shape-finding count of one photo jumps by a few logs on a mirrored, re-saved or resized copy.
+    # With this on, the finders also run on a mirrored and a half-size copy and a circle is kept only
+    # when two of the three runs agree on it. It triples the finding time (about 25 s for a 12 MP photo
+    # on a CPU) and only runs on photos at least 2400 px on the short side.
+    consensus_vote: bool = True
+    # The photo gets a note ("count unstable") when the three runs differ by more than this many logs.
+    consensus_max_spread: int = Field(default=3, ge=0)
 
 
 class LoadsConfig(BaseModel):

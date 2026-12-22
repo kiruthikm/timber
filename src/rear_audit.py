@@ -17,7 +17,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from src.detector import DetectionOutput, TimberDetector, is_out_of_memory
 from src.geometry import classify_batch_sizes, estimate_circle_diameter_px
 from src.schemas import AppConfig, RearAuditReport, RearLogRecord, SizeFlag
-from src.photo_quality import check_photo
+from src.photo_quality import PhotoCheck, check_photo, scene_brightness, scene_roi
 from src.reference_board import BoardScale, find_board_scale
 from src.volume import LoadVolume, estimate_load_volume
 
@@ -39,6 +39,8 @@ class _LogCandidate:
     mask: Optional[np.ndarray] = None
     ring_support: float = 1.0
     rect_box: Optional[np.ndarray] = None
+    # How much of the drawn circle's rim lies on a clear edge; measured once, on the final circles.
+    rim_edge_cover: Optional[float] = None
 
 
 def load_image_bgr(image_path: str | Path) -> np.ndarray:
@@ -204,6 +206,7 @@ _RESCUE_STARTS = ((0.0, 0.0), (-0.45, 0.0), (0.45, 0.0), (0.0, -0.45), (0.0, 0.4
 # and leave the finder's circle where the snapped one grew past it (a dark log, and a log half
 # behind a cloth).
 _REFINE_METHODS = ("hough", "contour")  # model masks and floor poles are left as they are
+_RIM_METHODS = ("hough", "contour", "rescue")  # circles found by shape: no model confidence
 _REFINE_MIN_EXISTING = 5
 _REFINE_MIN_EDGE_COVER = 0.50
 _REFINE_MAX_FIT_RMS = 0.08  # a clear rim is round; a rim that is not leaves the finder's circle
@@ -393,6 +396,26 @@ def _snap_outline(
     )
 
 
+def _rim_edge_cover(smooth: np.ndarray, sigma: float, cx: float, cy: float, radius: float) -> float:
+    """Share (0-1) of a drawn circle's rim that lies on a clear edge.
+
+    Unlike ``_snap_outline`` this does not move the circle: it follows the best closed outline
+    within 8% of the circle's own radius and counts the angles where that outline is a clear edge
+    (the same test as ``_Outline.edge_cover``, so 0.5 is the refinement's "clear" limit).
+    """
+    angles = np.linspace(0.0, 2.0 * math.pi, 72, endpoint=False)
+    lo, hi = 0.92 * radius, 1.08 * radius
+    step = max(0.75, 0.008 * radius)
+    radii = np.linspace(lo, hi, max(8, int((hi - lo) / step)))
+    map_x = (cx + radii[None, :] * np.cos(angles)[:, None]).astype(np.float32)
+    map_y = (cy + radii[None, :] * np.sin(angles)[:, None]).astype(np.float32)
+    profile = cv2.remap(smooth, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    strength = np.abs(np.gradient(profile, step, axis=1)) * sigma
+    path = _closed_radius_path(strength)
+    along = strength[np.arange(len(angles)), path]
+    return float(np.mean(along >= _RESCUE_EDGE_CONTRAST))
+
+
 def _prepare_snap_image(
     image_bgr: np.ndarray, existing: list[_LogCandidate], med_r: float
 ) -> Optional[tuple[np.ndarray, float, int, int]]:
@@ -474,6 +497,113 @@ def _polish_outline(
     return best if best.evidence >= outline.evidence + _RESCUE_POLISH_MARGIN else outline
 
 
+# --- Dim photos --------------------------------------------------------------------------------
+# The finders' edge limits (Canny 45/120, Hough 95-100) are fixed grey levels, so a photo taken in
+# poor light loses its edges and the count collapses without any warning: on copies of the sample
+# photos at 60/50/40% light the count fell from 48 to 44/26/6. Gradients scale with the light, so a
+# straight gain brings them back. The gain is only applied when the truck-bed region's median grey
+# is under this floor, the dimmest of the three sample photos (69; the others read 89 and 107), so
+# a photo that is bright enough reaches the finders exactly as it was.
+_EXPOSURE_FLOOR_GREY = 66.0
+_EXPOSURE_MAX_GAIN = 4.0  # a gain beyond this amplifies noise and 8-bit banding more than it helps
+
+
+def _lift_exposure(image_bgr: np.ndarray) -> tuple[np.ndarray, float]:
+    """The photo as the log finders should see it, and the gain applied (1.0 = untouched).
+
+    A dim photo is multiplied by ``floor / median`` (at most ``_EXPOSURE_MAX_GAIN``) so the
+    truck-bed region reaches the median the finders are known to work from. The input is never
+    changed; a photo that is bright enough (or black) is returned as the same array.
+    """
+    median = scene_brightness(image_bgr)
+    if median >= _EXPOSURE_FLOOR_GREY or median < 1.0:
+        return image_bgr, 1.0
+    gain = min(_EXPOSURE_MAX_GAIN, _EXPOSURE_FLOOR_GREY / median)
+    table = np.clip(np.arange(256, dtype=np.float32) * gain, 0.0, 255.0).astype(np.uint8)
+    return cv2.LUT(image_bgr, table), float(gain)
+
+
+# --- Voting over variants of the same photo ----------------------------------------------------
+# The finders count a few logs more or fewer on a mirrored, re-saved or resized copy of the same
+# photo (on the three sample photos: 48/48/48 became 49/49/50 on a re-save and 52/46/47 mirrored).
+# A circle that two of three runs (the photo, its mirror image, a half-size copy) agree on is kept;
+# a circle only one run drew is dropped. On those photos this found all 144 hand-checked logs and
+# cut the extra marks from 5 to 2 (3-of-3 lost 13 logs, so two votes are enough).
+_VOTE_MIN_SHORT_SIDE = 2400  # the half-size copy must still be about 1200 px; below that it finds too little
+_VOTE_MATCH = 0.4  # two circles are the same log when their centres are within this share of a diameter
+_VOTE_NEEDED = 2
+_VOTE_MIN_KEPT_SHARE = 0.8  # a vote that drops more than 20% of the photo's own circles is not trusted: the copies find too little to outvote it
+_CHECKS_KEPT_WHEN_REJECTED = ("too_dark", "low_resolution")  # photo checks that still show when no stack was found
+
+
+def _vote_circles(
+    variants: list[list[_LogCandidate]], needed: int = _VOTE_NEEDED
+) -> tuple[list[_LogCandidate], dict[str, int]]:
+    """Keep the circles that ``needed`` of the variants agree on.
+
+    ``variants[0]`` is the photo itself and the rest are runs on altered copies, with their circles
+    already mapped back into the photo's pixels. A circle the photo's own run drew is kept as it is
+    (so agreed circles keep the size they always had); a circle only the other runs agree on is
+    added at their median position and size, unless it would overlap a kept one.
+
+    Returns the kept circles and counts: ``kept``, ``dropped`` (drawn by one run only, the
+    photo's or another's) and ``added`` (kept without the photo's own run).
+    """
+    clusters: list[dict[int, _LogCandidate]] = []
+    for index, circles in enumerate(variants):
+        for cand in circles:
+            best: Optional[dict[int, _LogCandidate]] = None
+            best_dist = 0.0
+            for cluster in clusters:
+                if index in cluster:
+                    continue
+                members = list(cluster.values())
+                mean_d = float(np.mean([m.diameter_px for m in members]))
+                dist = math.hypot(
+                    cand.center_xy[0] - float(np.mean([m.center_xy[0] for m in members])),
+                    cand.center_xy[1] - float(np.mean([m.center_xy[1] for m in members])),
+                )
+                if dist <= _VOTE_MATCH * mean_d and (best is None or dist < best_dist):
+                    best, best_dist = cluster, dist
+            if best is None:
+                clusters.append({index: cand})
+            else:
+                best[index] = cand
+
+    kept: list[_LogCandidate] = []
+    pending: list[_LogCandidate] = []
+    dropped = 0
+    for cluster in clusters:
+        if len(cluster) < needed:
+            dropped += 1
+        elif 0 in cluster:
+            kept.append(cluster[0])
+        else:
+            members = list(cluster.values())
+            diameter = float(np.median([m.diameter_px for m in members]))
+            pending.append(
+                replace(
+                    members[0],
+                    center_xy=(
+                        float(np.median([m.center_xy[0] for m in members])),
+                        float(np.median([m.center_xy[1] for m in members])),
+                    ),
+                    diameter_px=diameter,
+                    area_px=math.pi * (0.5 * diameter) ** 2,
+                    mask=None,
+                    rim_edge_cover=None,
+                )
+            )
+    added = 0
+    for cand in pending:
+        if _is_overlapping_candidate(cand, kept):
+            dropped += 1
+        else:
+            kept.append(cand)
+            added += 1
+    return kept, {"kept": len(kept), "dropped": dropped, "added": added}
+
+
 def _sanitize_session_id(raw_id: str) -> str:
     """Normalize session identifier to safe filename characters."""
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_id).strip("_")
@@ -513,6 +643,9 @@ class RearAuditPipeline:
         self.model_skipped = False  # set when the model could not run on the last image
         self.circles_refined = 0  # circles whose size was refined on the last image
         self.circles_settled = 0  # circles the settling pass moved on the last image
+        self.exposure_gain = 1.0  # gain applied to a dim last image before the finders (1.0 = none)
+        # What the vote over variants did on the last image; None when it did not run.
+        self.consensus: Optional[dict[str, Any]] = None
 
     @property
     def detector(self) -> TimberDetector:
@@ -618,16 +751,8 @@ class RearAuditPipeline:
             if x2 > x1 and y2 > y1:
                 return x1, y1, x2, y2
 
-        if max(height, width) >= 1500:
-            # Real camera yard photos place the stacked truck bed away from top sky & floor glare.
-            return (
-                int(round(0.18 * width)),
-                int(round(0.20 * height)),
-                int(round(0.90 * width)),
-                int(round(0.84 * height)),
-            )
-
-        return 0, 0, width, height
+        # Real camera yard photos place the stacked truck bed away from top sky & floor glare.
+        return scene_roi(height, width)
 
     @staticmethod
     def _is_sky_like_patch(image_bgr: np.ndarray, cx: float, cy: float, radius: float) -> bool:
@@ -980,6 +1105,42 @@ class RearAuditPipeline:
                 break
         self.circles_settled = len(moved_any)
         return settled
+
+    @staticmethod
+    def _measure_rim_edge_cover(
+        image_bgr: np.ndarray,
+        candidates: list[_LogCandidate],
+    ) -> list[_LogCandidate]:
+        """Record, for each shape-found circle, how much of its rim lies on a clear edge.
+
+        Measured on the final circles, after the refinement, rescue and settling, so it describes
+        the circle that is reported. Only the field ``rim_edge_cover`` is set; centres, sizes and
+        the list itself are untouched, so the count cannot change. Model detections keep their own
+        confidence and are not measured.
+        """
+        if not any(c.method in _RIM_METHODS for c in candidates):
+            return candidates
+        med_r = 0.5 * float(np.median([c.diameter_px for c in candidates]))
+        if med_r <= 2.0:
+            return candidates
+        prepared = _prepare_snap_image(image_bgr, candidates, med_r)
+        if prepared is None:
+            return candidates
+        smooth, sigma, x1, y1 = prepared
+        return [
+            replace(
+                cand,
+                rim_edge_cover=round(
+                    _rim_edge_cover(
+                        smooth, sigma, cand.center_xy[0] - x1, cand.center_xy[1] - y1, 0.5 * cand.diameter_px
+                    ),
+                    3,
+                ),
+            )
+            if cand.method in _RIM_METHODS
+            else cand
+            for cand in candidates
+        ]
 
     def _refine_circle_sizes(
         self,
@@ -1560,6 +1721,9 @@ class RearAuditPipeline:
         self.model_skipped = False
         self.circles_refined = 0
         self.circles_settled = 0
+        self.consensus = None
+        # The model sees the photo as taken; only the shape finders get the brightened copy.
+        finder_bgr, self.exposure_gain = self._detection_image(image_bgr)
         try:
             detections = self.detector.segment_rear_logs(image_bgr)
         except Exception as exc:
@@ -1577,13 +1741,80 @@ class RearAuditPipeline:
         fallback_used = False
         if self._should_run_fallback(len(primary_candidates)):
             candidates, fallback_used = self._augment_with_fallback(
-                image_bgr, primary_candidates
+                finder_bgr, primary_candidates
             )
+            if fallback_used and self._should_vote(finder_bgr, primary_candidates):
+                candidates = self._vote_over_variants(finder_bgr, candidates)
         else:
             candidates = primary_candidates
 
         ordered_candidates = self._sort_reading_order(candidates)
         return ordered_candidates, primary_raw_count, len(primary_candidates), fallback_used
+
+    def _detection_image(self, image_bgr: np.ndarray) -> tuple[np.ndarray, float]:
+        """The photo the shape finders should look at, and the gain applied (1.0 = as taken)."""
+        if not self.config.rear_audit.lift_dim_photos:
+            return image_bgr, 1.0
+        return _lift_exposure(image_bgr)
+
+    def _should_vote(self, image_bgr: np.ndarray, primary_candidates: list[_LogCandidate]) -> bool:
+        """Whether to vote over variants: switched on, a photo big enough, and no model circles.
+
+        The variant runs know nothing of model detections (their masks and positions would have
+        to be mirrored and shrunk too), so a photo the model found circles on is not voted on.
+        """
+        return (
+            bool(self.config.rear_audit.consensus_vote)
+            and not primary_candidates
+            and min(image_bgr.shape[:2]) >= _VOTE_MIN_SHORT_SIDE
+        )
+
+    def _vote_over_variants(
+        self,
+        image_bgr: np.ndarray,
+        original: list[_LogCandidate],
+    ) -> list[_LogCandidate]:
+        """Keep the circles that two of three runs agree on: the photo, its mirror image, half size.
+
+        ``original`` is the finders' result on ``image_bgr`` itself. If the vote would drop more
+        than 20% of those circles (``_VOTE_MIN_KEPT_SHARE``) the copies are not finding what the
+        photo's own run finds, so they cannot be trusted to outvote it and ``original`` is returned
+        unchanged. What happened is left in ``self.consensus`` for the report.
+        """
+        height, width = image_bgr.shape[:2]
+        refined, settled = self.circles_refined, self.circles_settled
+
+        mirrored, _ = self._augment_with_fallback(cv2.flip(image_bgr, 1), [])
+        mirrored = [
+            replace(c, center_xy=(width - 1 - c.center_xy[0], c.center_xy[1]), mask=None)
+            for c in mirrored
+        ]
+        half_image = cv2.resize(image_bgr, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+        half, _ = self._augment_with_fallback(half_image, [])
+        # A half-size pixel i covers photo pixels 2i and 2i+1, so its centre is at 2i + 0.5.
+        half = [
+            replace(
+                c,
+                center_xy=(2.0 * c.center_xy[0] + 0.5, 2.0 * c.center_xy[1] + 0.5),
+                diameter_px=2.0 * c.diameter_px,
+                area_px=4.0 * c.area_px,
+                mask=None,
+            )
+            for c in half
+        ]
+        # The runs on the copies must not change what the photo's own run reported.
+        self.circles_refined, self.circles_settled = refined, settled
+
+        counts = [len(original), len(mirrored), len(half)]
+        kept, stats = _vote_circles([original, mirrored, half])
+        trusted = len(kept) >= _VOTE_MIN_KEPT_SHARE * len(original)
+        self.consensus = {
+            "applied": trusted,
+            "run_counts": counts,
+            "spread": max(counts) - min(counts),
+            **stats,
+        }
+        return kept if trusted else original
 
     def extract_log_masks(
         self,
@@ -1701,6 +1932,7 @@ class RearAuditPipeline:
         output_dir: Optional[str | Path] = None,
         session_id: Optional[str] = None,
         allow_non_stack: bool = False,
+        source_name: Optional[str] = None,
     ) -> RearAuditReport:
         """Run rear-view circular log-end audit on an image and persist snapshot/report.
 
@@ -1711,6 +1943,10 @@ class RearAuditPipeline:
             session_id: Optional session identifier used in output filenames.
             allow_non_stack: Keep the marks even when they do not look like a
                 log stack. By default such a photo is reported with no logs.
+            source_name: What to write as the report's ``source_file``. Give the
+                original file name when ``image_path`` is only a temporary copy of an
+                upload, so the saved report does not keep a temp path that no longer
+                exists. By default the path as given is recorded.
 
         Returns:
             Populated ``RearAuditReport`` containing measurements and output paths.
@@ -1734,7 +1970,10 @@ class RearAuditPipeline:
         stack_rejected = not (looks_like_stack or allow_non_stack)
         if stack_rejected:
             stack_candidates = []
-        floor_poles = self._detect_floor_poles(image_bgr, stack_candidates)
+        # The rim measure and the floor poles look at the photo the way the finders did.
+        finder_bgr, _ = self._detection_image(image_bgr)
+        stack_candidates = self._measure_rim_edge_cover(finder_bgr, stack_candidates)
+        floor_poles = self._detect_floor_poles(finder_bgr, stack_candidates)
         floor_poles_ordered = sorted(floor_poles, key=lambda c: c.center_xy[0])
         ordered_candidates = stack_candidates + floor_poles_ordered
 
@@ -1777,6 +2016,25 @@ class RearAuditPipeline:
             board_expected=rear_cfg.reference_marker_cm is not None and bool(stack_candidates),
             has_other_scale=rear_cfg.pixel_to_cm is not None,
         )
+        consensus = self.consensus
+        if (
+            consensus is not None
+            and not stack_rejected
+            and consensus["spread"] > rear_cfg.consensus_max_spread
+        ):
+            first, second, third = consensus["run_counts"]
+            photo_checks.append(
+                PhotoCheck(
+                    code="count_unstable", severity="note", value=float(consensus["spread"]),
+                    message=f"Three trial counts of this photo disagree ({first}, {second} and {third} logs), "
+                    "so some marks may be wrong or missing. Check the marks before saving.",
+                )
+            )
+        # A photo with no stack found keeps only the hints that can explain why (dark, tiny).
+        reported_checks = [
+            check for check in photo_checks
+            if not stack_rejected or check.code in _CHECKS_KEPT_WHEN_REJECTED
+        ]
         log_length_m = rear_cfg.log_length_m
         volume: Optional[LoadVolume] = None
         if px_to_cm is not None and log_length_m is not None and stack_candidates:
@@ -1809,6 +2067,7 @@ class RearAuditPipeline:
                     confidence=(
                         round(cand.confidence, 4) if cand.method == "primary" else None
                     ),
+                    rim_edge_cover=None if on_floor else cand.rim_edge_cover,
                     volume_cft=volume.per_log_cft[log_id - 1] if volume else None,
                 )
             )
@@ -1837,7 +2096,7 @@ class RearAuditPipeline:
         )
         report = RearAuditReport(
             session_id=resolved_session,
-            source_file=str(src_path),
+            source_file=source_name if source_name else str(src_path),
             total_count=len(logs),
             median_diameter_px=round(median_diameter_px, 2),
             thin_count=thin_count,
@@ -1855,7 +2114,11 @@ class RearAuditPipeline:
                 "looks_like_stack": looks_like_stack,
                 "stack_rejected": stack_rejected,
                 # What to fix if the photo should be taken again (blur, dark, cut off, no board).
-                "photo_checks": [] if stack_rejected else [check.model_dump() for check in photo_checks],
+                "photo_checks": [check.model_dump() for check in reported_checks],
+                # Gain applied to a dim photo before the circle finders (1.0 = the photo as taken).
+                "exposure_gain": round(self.exposure_gain, 3),
+                # The vote over the photo, its mirror image and a half-size copy; None when it did not run.
+                "consensus": self.consensus,
                 "primary_raw_count": primary_raw_count,
                 "primary_filtered_count": primary_filtered_count,
                 "hybrid_fallback_used": fallback_used,
