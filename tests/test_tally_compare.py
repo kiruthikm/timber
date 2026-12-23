@@ -389,3 +389,34 @@ def test_logs_with_no_outline_count_but_are_left_out_of_the_sizes_and_put_at_the
     assert full.photo_sized == full.photo_count == 54
     with pytest.raises(ValueError, match="photo_count"):
         compare_to_tally(sizes, sheet, photo_count=10)
+
+
+# --- files that are not sheets at all: a plain message, never an exception ----------------------
+
+_JPEG_LIKE = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01" + bytes(range(256)) * 40  # a photo's header and binary data
+
+
+@pytest.mark.parametrize("name", ["photo.jpeg", "PHOTO-2026-12-22.jpg.jpeg", "scan.pdf", "noextension"])
+def test_a_binary_file_is_refused_with_a_plain_message(name: str) -> None:
+    with pytest.raises(TallyError, match=r"not an Excel workbook \(\.xlsx\) or a CSV table"):
+        parse_tally(_JPEG_LIKE, name)
+
+
+def test_a_binary_file_named_csv_is_refused_not_raised_as_a_csv_error() -> None:
+    with pytest.raises(TallyError, match="could not be read as a CSV table"):
+        parse_tally(b"A" * 300_000 + b"\n", "huge_line.csv")  # one line longer than the csv module will read
+    with pytest.raises(TallyError):
+        parse_tally(_JPEG_LIKE, "tally.csv")
+
+
+def test_a_text_file_with_an_unknown_name_is_still_read_as_a_table() -> None:
+    assert parse_tally(b"LOG NO,LEN,GIRTH\n1,3.8,88\n", "tally").girths_cm == [88.0]
+
+
+def test_a_workbook_that_cannot_be_unpacked_is_refused_in_plain_words(monkeypatch: pytest.MonkeyPatch) -> None:
+    def encrypted(self, name, pwd=None):
+        raise RuntimeError("File 'xl/worksheets/sheet1.xml' is encrypted, password required for extraction")
+
+    monkeypatch.setattr(zipfile.ZipFile, "read", encrypted)
+    with pytest.raises(TallyError, match="damaged or password-protected"):
+        parse_tally(_inline_workbook(_tally_rows([90, 91])), "x.xlsx")

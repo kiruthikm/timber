@@ -173,3 +173,13 @@ def test_a_photo_count_larger_than_the_sizes_sent_counts_the_logs_without_an_out
     assert "2 of the photo's logs have no outline" in " ".join(comparison["notes"])
     assert too_few.status_code == 400 and "photo_count" in too_few.json()["detail"]
     assert zero.status_code == 422
+
+
+def test_a_photo_chosen_as_the_sheet_gets_a_plain_400_not_a_server_error(tmp_path: Path) -> None:
+    """Found by driving the real page: the photo itself picked as the tally sheet used to be a 500."""
+    photo_like = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01" + bytes(range(256)) * 400
+    with TestClient(_app(tmp_path), raise_server_exceptions=False) as client:
+        for name in ("PHOTO-2026-12-22-17-31-28.jpg.jpeg", "photo.csv"):
+            resp = _post(client, content=photo_like, name=name)
+            assert resp.status_code == 400, (name, resp.text)
+            assert resp.json()["detail"].startswith("That file")

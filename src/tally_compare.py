@@ -23,6 +23,7 @@ import re
 import statistics
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Optional, Sequence
@@ -211,8 +212,11 @@ def _xlsx_rows(content: bytes) -> Rows:
                     return rows
                 first = first if first is not None else rows
             return first or []
-        except (ET.ParseError, KeyError) as exc:
-            raise TallyError("That file could not be read as an Excel workbook.") from exc
+        except TallyError:
+            raise
+        except (ET.ParseError, KeyError, RuntimeError, NotImplementedError, EOFError, zlib.error) as exc:
+            # RuntimeError: a password-protected workbook; NotImplementedError: a compression zipfile lacks.
+            raise TallyError("That file could not be read as an Excel workbook (is it damaged or password-protected?).") from exc
 
 
 def _csv_rows(content: bytes) -> Rows:
@@ -225,10 +229,13 @@ def _csv_rows(content: bytes) -> Rows:
     except csv.Error:
         dialect = csv.excel
     rows: Rows = []
-    for position, record in enumerate(csv.reader(io.StringIO(text), dialect), start=1):
-        if position > MAX_ROWS + _HEADER_SEARCH_ROWS:
-            raise TallyError(f"That file has more than {MAX_ROWS} rows; a truck's tally is far shorter.")
-        rows.append((position, {i: cell for i, cell in enumerate(record) if cell.strip()}))
+    try:
+        for position, record in enumerate(csv.reader(io.StringIO(text), dialect), start=1):
+            if position > MAX_ROWS + _HEADER_SEARCH_ROWS:
+                raise TallyError(f"That file has more than {MAX_ROWS} rows; a truck's tally is far shorter.")
+            rows.append((position, {i: cell for i, cell in enumerate(record) if cell.strip()}))
+    except csv.Error as exc:  # binary data or a line far longer than any table has
+        raise TallyError("That file could not be read as a CSV table.") from exc
     return rows
 
 
@@ -269,8 +276,11 @@ def parse_tally(content: bytes, filename: str = "", *, default_length_m: Optiona
         raise TallyError("The file is too large to be a tally sheet.")
     if content.startswith(_OLE_MAGIC) or filename.lower().endswith(".xls"):
         raise TallyError("Old .xls files are not read. Save the sheet as .xlsx (or .csv) and try again.")
-    as_csv = filename.lower().endswith((".csv", ".txt")) or not content.startswith(b"PK")
-    rows = _csv_rows(content) if as_csv else _xlsx_rows(content)
+    is_zip = content.startswith(b"PK")
+    named_csv = filename.lower().endswith((".csv", ".txt"))
+    if not is_zip and not named_csv and b"\x00" in content[:4096]:
+        raise TallyError("That file is not an Excel workbook (.xlsx) or a CSV table.")  # a photo, a PDF, ...
+    rows = _csv_rows(content) if named_csv or not is_zip else _xlsx_rows(content)
     header = _find_header(rows)
     if header is None:
         raise TallyError("No GIRTH column was found. The sheet needs a heading row with GIRTH (and LEN, LOG NO).")

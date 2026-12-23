@@ -55,7 +55,7 @@
   .log-table table { border-collapse:collapse; width:100%; font-size:13px; }
   .log-table th, .log-table td { padding:4px 8px; border-bottom:1px solid var(--line); text-align:left; }
   .log-table th { position:sticky; top:0; background:var(--card); }
-  .log-table td.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .log-table td.num, .log-table th.num { text-align:right; font-variant-numeric:tabular-nums; }
   .log-table tr.total td { font-weight:600; }
   /* The preview of the Excel tally sheet: the sheet's own look (Times, boxed cells, bold headings). */
   .log-table table.sheet { border-collapse:separate; border-spacing:0; width:auto; min-width:100%;
@@ -386,7 +386,7 @@ function tallyResultNodes(data) {
   const facts = [`${sheet.logs} logs`, ...sheet.heading, `${sheet.total_cft.toFixed(1)} cft`,
     `median girth ${sheet.girth_median_cm} cm`].join(" · ");
   const rows = comparison.quantiles.map((q) => el("tr", {},
-    el("td", {class: "num"}, `${q.percent}%`), el("td", {class: "num"}, q.tally.toFixed(3)),
+    el("td", {}, `${q.percent}%`), el("td", {class: "num"}, q.tally.toFixed(3)),
     el("td", {class: "num"}, q.photo.toFixed(3))));
   const implied = comparison.implied;
   return [
@@ -394,7 +394,7 @@ function tallyResultNodes(data) {
     ...sheet.warnings.map(warn),
     el("ul", {}, ...comparison.notes.map((note) => el("li", {}, note))),
     el("div", {class: "log-table"}, el("table", {},
-      el("thead", {}, el("tr", {}, el("th", {}, "From smallest to largest"), el("th", {}, "Sheet"), el("th", {}, "Photo"))),
+      el("thead", {}, el("tr", {}, el("th", {}, "From smallest to largest"), el("th", {class: "num"}, "Sheet"), el("th", {class: "num"}, "Photo"))),
       el("tbody", {}, ...rows))),
     el("p", {class: "hint"}, "Each log's size divided by the median of its own group, so the table needs no scale. "
       + `A scale of ${implied.cm_per_px_matching_medians} cm per pixel would make the two medians equal and `
