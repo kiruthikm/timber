@@ -107,6 +107,19 @@ rear_audit:
   # only when two of the three agree. About 3x slower; only for photos 2400 px or more on the short side.
   consensus_vote: true
   consensus_max_spread: 3      # "count unstable" note when the three runs differ by more logs than this
+  # A circle under the THIN limit may sit on a ring inside its log, off to one side of the log's own
+  # rim. When a bigger, clearer outline around it is found, the circle is replaced by that outline.
+  # Only moves and resizes circles; the count never changes.
+  regrow_thin_circles: true
+  # A second opinion from SAM, once the count is settled (zero-shot model mode only; about 10-15 s of CPU
+  # per photo): a circle well off its log's mask is moved onto it, and a clean round log-sized mask that
+  # touches the stack and overlaps no circle is added.
+  sam_check: true
+  # Where the truck bed is in the photo, [left, top, right, bottom] as shares of its width and height,
+  # for a camera that does not move. The circle finders search only there and a circle centred outside
+  # it is dropped. null: found without it, which cannot tell a yard log behind the truck from one in it.
+  # e.g. bed_region: [0.24, 0.24, 0.67, 0.74]
+  bed_region: null
 
 loads:
   # A set (one round of loading) is flagged when the bay-camera count and the phone-photo count

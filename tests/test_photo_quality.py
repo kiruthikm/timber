@@ -6,7 +6,16 @@ import cv2
 import numpy as np
 import pytest
 
-from src.photo_quality import PhotoCheck, check_photo, scene_brightness, scene_roi, sharpness, verdict
+from src.photo_quality import (
+    MAX_EDGE_ALIGNMENT,
+    PhotoCheck,
+    check_photo,
+    edge_alignment,
+    scene_brightness,
+    scene_roi,
+    sharpness,
+    verdict,
+)
 from src.reference_board import BoardScale, MarkerReading
 
 
@@ -165,3 +174,70 @@ def test_a_photo_with_no_logs_only_gets_the_checks_that_need_none() -> None:
 
     assert _codes(checks) == ["low_resolution"]
     assert isinstance(checks[0], PhotoCheck)
+
+
+def _rings_photo(circles, size=(1800, 2400)) -> np.ndarray:
+    """Log ends seen from behind: concentric rings and a crack in each circle, on a dark photo."""
+    image = np.full((*size, 3), 30, dtype=np.uint8)
+    for x, y, d in circles:
+        centre, radius = (int(x), int(y)), int(d / 2)
+        cv2.circle(image, centre, radius, (90, 120, 160), -1)
+        for ring in range(1, 5):
+            cv2.circle(image, centre, int(radius * ring / 5), (50, 70, 100), 3)
+        cv2.line(image, (centre[0] - radius // 2, centre[1] - radius // 3), (centre[0] + radius // 3, centre[1] + radius // 2), (50, 70, 100), 3)
+    return cv2.GaussianBlur(image, (0, 0), 2)
+
+
+def _side_view_photo(circles, size=(1800, 2400)) -> np.ndarray:
+    """Logs seen from the side: long bark lines, nearly all horizontal, with the circles lying on them."""
+    image = np.full((*size, 3), 40, dtype=np.uint8)
+    rng = np.random.default_rng(5)
+    for y in range(300, 1500, 14):
+        cv2.line(image, (500, y + int(rng.integers(-2, 3))), (2000, y + int(rng.integers(-2, 3))), (int(rng.integers(70, 130)),) * 3, 3)
+    return cv2.GaussianBlur(image, (0, 0), 2)
+
+
+def test_edge_alignment_tells_end_faces_from_the_side_of_a_log() -> None:
+    _, circles = _stack_photo()
+    rear = edge_alignment(_rings_photo(circles), circles)
+    side = edge_alignment(_side_view_photo(circles), circles)
+
+    assert rear is not None and side is not None
+    assert rear < 0.2  # rings and cracks run every way
+    assert side > 0.6  # parallel lines
+    assert rear < MAX_EDGE_ALIGNMENT < side
+
+
+def test_edge_alignment_does_not_depend_on_which_way_the_lines_run_or_on_the_photo_size() -> None:
+    _, circles = _stack_photo()
+    side = _side_view_photo(circles)
+    turned = cv2.rotate(side, cv2.ROTATE_90_CLOCKWISE)
+    turned_circles = [(side.shape[0] - y, x, d) for x, y, d in circles]  # the same circles, after the turn
+    small = cv2.resize(side, None, fx=0.4, fy=0.4, interpolation=cv2.INTER_AREA)
+
+    base = edge_alignment(side, circles)
+    assert edge_alignment(turned, turned_circles) == pytest.approx(base, abs=0.08)
+    assert edge_alignment(small, [(x * 0.4, y * 0.4, d * 0.4) for x, y, d in circles]) == pytest.approx(base, abs=0.1)
+
+
+def test_edge_alignment_needs_a_few_circles_to_say_anything() -> None:
+    image, circles = _stack_photo()
+
+    assert edge_alignment(image, circles[:4]) is None
+    assert edge_alignment(image, []) is None
+    assert edge_alignment(np.zeros((600, 800, 3), dtype=np.uint8), circles[:6]) is None  # no edges at all
+
+
+def test_a_side_view_gets_a_retake_check_and_a_rear_view_does_not() -> None:
+    image, circles = _stack_photo()
+
+    side = check_photo(image, circles, view_alignment=0.64)
+    rear = check_photo(image, circles, view_alignment=0.06)
+    unmeasured = check_photo(image, circles)
+
+    wrong = [check for check in side if check.code == "wrong_view"]
+    assert len(wrong) == 1 and wrong[0].severity == "retake" and wrong[0].value == pytest.approx(0.64)
+    assert "side view" in wrong[0].message and "behind" in wrong[0].message
+    assert "wrong_view" not in _codes(rear) and "wrong_view" not in _codes(unmeasured)
+    assert verdict(side) == "retake"
+    assert side[0].code == "wrong_view" or side[0].severity == "retake"  # retake reasons come first

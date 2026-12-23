@@ -17,7 +17,14 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from src.detector import DetectionOutput, TimberDetector, is_out_of_memory
 from src.geometry import classify_batch_sizes, estimate_circle_diameter_px
 from src.schemas import AppConfig, RearAuditReport, RearLogRecord, SizeFlag
-from src.photo_quality import PhotoCheck, check_photo, scene_brightness, scene_roi
+from src.photo_quality import (
+    MAX_EDGE_ALIGNMENT,
+    PhotoCheck,
+    check_photo,
+    edge_alignment,
+    scene_brightness,
+    scene_roi,
+)
 from src.reference_board import BoardScale, find_board_scale
 from src.volume import LoadVolume, estimate_load_volume
 
@@ -196,6 +203,93 @@ _RESCUE_MAX_SHARE = 0.15  # never add more than this share of the logs already a
 _RESCUE_MAX_SEEDS = 60  # bounds the work on a busy photo (holes come first, then rejected circles)
 _RESCUE_STARTS = ((0.0, 0.0), (-0.45, 0.0), (0.45, 0.0), (0.0, -0.45), (0.0, 0.45))
 
+# A log on the outer edge of the stack has no logs on its open side, so it fails the checks above
+# (open sector over 200 degrees), and no hole peak ever forms next to it (free space only grows
+# outward). It is looked for separately: seeds touching the outside of the accepted logs, and a
+# stricter outline test in place of the open-sector limit. Everything else must be clearer: a good
+# rim all the way round, a round outline, a log-sized circle that touches an accepted log. Set from
+# 4 photos (3 of one scene, 1 hazy rear photo) scored through 19 variants: tuned on the three sample
+# photos alone, the rule found 7-9 logs the audit missed on the hazy photo and added no circle that
+# was not a log on either scene; tuned on the hazy photo alone it added false circles on the others.
+_EDGE_SIZE_BAND = (0.80, 1.20)  # radius as a share of the median radius
+_EDGE_MIN_EVIDENCE = 0.55
+_EDGE_MIN_COVER = 0.60
+_EDGE_MIN_LIT_FACE = 0.40
+_EDGE_MAX_FIT_RMS = 0.08
+_EDGE_MAX_TOUCH_GAP = 0.25  # an accepted log's edge must lie within this many median diameters
+_EDGE_SEED_DIRECTIONS = 12  # seeds are placed around each accepted log
+_EDGE_MAX_SEEDS = 120  # bounds the work on a busy photo
+
+# --- SAM check: a second opinion on the circles and on logs that are missing -------------------
+# The shape finders judge a log by its rim. SAM judges it by what it looks like as a whole, which fails
+# differently, so the two together catch what either alone misses. Once the count is settled SAM is
+# asked for the mask at each circle's centre and at the spots a log could be missing (holes in the
+# stack, and just outside its edge). Only a *clean* mask is used: its area, taken as a disc, must overlap
+# the mask itself by at least _SAM_MIN_ROUNDNESS (masks that bleed into a log's long side or are cut by
+# something in front score 0.66-0.73 on the sample photos, sound ones 0.86-0.93).
+#  * A circle whose clean mask is centred more than _SAM_MOVE_SHIFT diameters away covers a different
+#    patch than its log (one edge log read 60 px, 24 px off its 88 px mask) and is moved onto the mask,
+#    but only when the image backs the new place clearly (see _SAM_MOVE_MIN_COVER).
+#    Sizes are NOT taken from the mask otherwise: it runs 2% larger on average, includes bark, and
+#    where it disagrees with a circle by 10-25% it is as often wrong as right.
+#  * A clean mask of a log's size that touches the stack and overlaps no circle is added. On the three
+#    sample photos and the hazy rear photo (411 prompts) this added exactly the two logs that were
+#    missing and no other circle, with the same two found for any roundness cut-off from 0.80 to 0.90.
+_SAM_MIN_EXISTING = 8
+_SAM_MIN_ROUNDNESS = 0.85
+_SAM_ADD_SIZE_BAND = (0.80, 1.25)  # of the median diameter
+_SAM_MOVE_SIZE_BAND = (0.65, 1.35)  # a mask this far from the median is not this load's log
+_SAM_MOVE_SHIFT = 0.20  # of the circle's diameter
+# A move says the old circle sits on the wrong patch, so the image must back the new place clearly: its
+# rim edge cover (see _rim_edge_cover) at least this high and this much above the old circle's. The mask
+# alone is not enough: on a flipped copy of the hazy photo a 62 px circle was "moved" onto a 95 px mask
+# that had spilled into the log behind (rim 0.42 -> 0.67), where the log is about 75 px. The one move that
+# was right (an edge log, 0.50 -> 0.86) clears both limits; the borderline ones (0.75 -> 0.51, 0.65 -> 0.57)
+# do not. One real case, so recheck on pilot photos.
+_SAM_MOVE_MIN_COVER = 0.75
+_SAM_MOVE_COVER_GAIN = 0.15
+_SAM_MAX_TOUCH_GAP = 0.25  # of the median diameter, from an added log's edge to an accepted log's
+_SAM_MAX_ADDED_SHARE = 0.15  # never add more than this share of the circles already accepted
+_SAM_MAX_PROMPTS = 300  # bounds the time and memory of one SAM call (about 0.8 MB of masks each)
+
+
+@dataclass(frozen=True)
+class _MaskDisc:
+    """The disc with the area and centre of a mask, and how well the mask fills it (0-1)."""
+
+    center_xy: tuple[float, float]
+    diameter_px: float
+    roundness: float
+
+
+def _mask_disc(mask: np.ndarray, x: float, y: float) -> Optional[_MaskDisc]:
+    """The piece of ``mask`` that holds the point (x, y), as a disc and its roundness; None if there is none.
+
+    Roundness is the overlap of the piece with the disc of its own area centred on it (intersection over
+    union): 1.0 for a perfect disc, lower for a mask with a tail, a flat cut or a ragged edge.
+    """
+    height, width = mask.shape[:2]
+    px, py = int(round(x)), int(round(y))
+    if not (0 <= px < width and 0 <= py < height) or not mask[py, px]:
+        return None
+    _, labels = cv2.connectedComponents(mask.astype(np.uint8))
+    piece = labels == labels[py, px]
+    area = float(piece.sum())
+    if area < 30.0:
+        return None
+    ys, xs = np.nonzero(piece)
+    cx, cy = float(xs.mean()), float(ys.mean())
+    diameter = 2.0 * math.sqrt(area / math.pi)
+    # Compare inside the piece's bounding box padded by the disc, not the whole photo.
+    x0, x1 = int(max(0, min(xs.min(), cx - diameter / 2) - 1)), int(min(width, max(xs.max(), cx + diameter / 2) + 2))
+    y0, y1 = int(max(0, min(ys.min(), cy - diameter / 2) - 1)), int(min(height, max(ys.max(), cy + diameter / 2) + 2))
+    gy, gx = np.ogrid[y0:y1, x0:x1]
+    disc = (gx - cx) ** 2 + (gy - cy) ** 2 <= (diameter / 2.0) ** 2
+    window = piece[y0:y1, x0:x1]
+    union = float((window | disc).sum())
+    return _MaskDisc((cx, cy), diameter, float((window & disc).sum()) / union if union else 0.0)
+
+
 # --- Refinement pass: the size of each circle the finders accept ------------------------------
 # Hough circles are found on a photo shrunk to 1024 px and can lock onto a neighbour's rim or a
 # ring inside the log, so one log measured on three near-identical photos came out up to 25%
@@ -228,6 +322,29 @@ _SETTLE_MAX_ROUNDS = 4  # snaps in a row for one circle
 _SETTLE_STILL = 0.02  # a snap that moves the radius less than this share has settled
 _SETTLE_MAX_SHIFT = 0.35  # how far the centre may move in one sweep, as a share of the new diameter
 _SETTLE_SWEEPS = 2  # a second sweep lets a circle grow once a neighbour has shrunk out of its way
+
+# --- Regrow pass: a thin reading that is really a ring inside the log ---------------------------
+# A snap only follows the outline it starts on, and it moves the centre a little at a time. A circle
+# drawn on a ring well inside a log (the bright heart of the end face) is a clean round edge, so every
+# check passes it, yet the log's own rim is outside the snap's reach and its centre is off to one side.
+# Such a circle reads far under its neighbours and is flagged THIN. This pass takes only the circles
+# below the THIN limit and searches wider: starts from the typical log size, with the centre moved
+# off in eight directions. A bigger outline replaces the thin circle only when it passes the rescue's
+# checks for a log, has a clearer rim than the circle it replaces, encloses that circle (the thin one
+# really is a ring inside it) and runs into no neighbour. Only a circle's centre and size can change,
+# so the same logs stay in the list (the reading order is worked out afterwards, from the new centres).
+_REGROW_METHODS = _RIM_METHODS
+_REGROW_MIN_GROWTH = 1.12  # the new radius as a share of the thin circle's: a real step, not a nudge
+_REGROW_MAX_SIZE = 1.30  # the new radius as a share of the typical radius
+_REGROW_COVER_MARGIN = 0.05  # the new rim must be this much clearer than the thin circle's ...
+_REGROW_CLEAR_COVER = 0.90  # ... or at least this clear (a rim cannot be much clearer than a ring that is already near 1.0)
+_REGROW_ENCLOSE = 1.10  # the thin circle must fit inside the new one, within this share of its radius
+_REGROW_START_RADII = (0.85, 1.0, 1.15)  # snap starts, as a share of the typical radius
+_REGROW_OFFSETS = ((0.0, 0.0),) + tuple(
+    (share * math.cos(math.radians(angle)), share * math.sin(math.radians(angle)))
+    for share in (0.2, 0.4)
+    for angle in range(0, 360, 45)
+)  # snap starts for the centre, as a share of the typical radius
 
 
 @dataclass
@@ -467,6 +584,63 @@ def _outline_is_a_log(
     )
 
 
+def _outline_is_an_edge_log(
+    outline: _Outline,
+    existing: list[_LogCandidate],
+    med_r: float,
+    offset: tuple[int, int],
+) -> bool:
+    """Whether an outline found next to the stack is a log on its outer edge.
+
+    Stricter than ``_outline_is_a_log`` on the rim (it may be open to the outside, so the open
+    sector is not limited): clear evidence and a round outline, and it must touch an accepted log.
+    """
+    low, high = _EDGE_SIZE_BAND
+    if not (
+        low * med_r <= outline.radius <= high * med_r
+        and outline.evidence >= _EDGE_MIN_EVIDENCE
+        and outline.edge_cover >= _EDGE_MIN_COVER
+        and outline.lit_face >= _EDGE_MIN_LIT_FACE
+        and outline.fit_rms <= _EDGE_MAX_FIT_RMS
+    ):
+        return False
+    cx, cy = outline.center_xy[0] + offset[0], outline.center_xy[1] + offset[1]
+    reach = _EDGE_MAX_TOUCH_GAP * 2.0 * med_r
+    return any(
+        math.hypot(c.center_xy[0] - cx, c.center_xy[1] - cy) - 0.5 * c.diameter_px - outline.radius <= reach
+        for c in existing
+    )
+
+
+def _edge_seeds(
+    existing: list[_LogCandidate], med_r: float, image_shape: tuple[int, int]
+) -> list[tuple[float, float]]:
+    """Spots just outside the accepted logs where another log of the same size could sit.
+
+    One ring of points around each accepted log, a log radius away from its edge, kept when no
+    accepted log is nearer than half a radius to it (so the space is free) and the point lies in
+    the photo. Nearby points are merged.
+    """
+    height, width = image_shape
+    centres = np.array([c.center_xy for c in existing], dtype=np.float64)
+    radii = np.array([0.5 * c.diameter_px for c in existing], dtype=np.float64)
+    angles = np.linspace(0.0, 2.0 * math.pi, _EDGE_SEED_DIRECTIONS, endpoint=False)
+    seeds: list[tuple[float, float]] = []
+    for centre, radius in zip(centres, radii):
+        for angle in angles:
+            x = centre[0] + (radius + 0.95 * med_r) * math.cos(angle)
+            y = centre[1] + (radius + 0.95 * med_r) * math.sin(angle)
+            if not (0.0 <= x < width and 0.0 <= y < height):
+                continue
+            if float((np.hypot(centres[:, 0] - x, centres[:, 1] - y) - radii).min()) < 0.5 * med_r:
+                continue
+            if all(math.hypot(x - sx, y - sy) > 0.5 * med_r for sx, sy in seeds):
+                seeds.append((x, y))
+                if len(seeds) >= _EDGE_MAX_SEEDS:
+                    return seeds
+    return seeds
+
+
 def _polish_outline(
     smooth: np.ndarray,
     sigma: float,
@@ -495,6 +669,81 @@ def _polish_outline(
             if found.evidence > best.evidence:
                 best = found
     return best if best.evidence >= outline.evidence + _RESCUE_POLISH_MARGIN else outline
+
+
+# --- Circles that are not on the stack ---------------------------------------------------------
+# With no model detections the finders search a fixed box of the photo, so a hand-held photo that shows
+# the yard around the truck gets circles on yard logs, a tree or the bumper board: on a hazy 1600 px rear
+# photo, 5 of the 53 circles were outside the truck bed. Three things take such circles out, and they
+# leave every circle that sits in the stack alone (checked on the three sample photos with mirrored,
+# blurred, shrunk and darkened copies, and on that photo with a mirrored, blurred and enlarged copy):
+#  * a bed region set for a fixed camera (rear_audit.bed_region): the finders search only there, and a
+#    circle centred outside it is dropped;
+#  * a circle cut off from the stack: circles are linked when the gap between them is at most half
+#    their mean diameter, and a group of up to 3 that does not touch the main body is dropped (the main
+#    body must hold 60% of the circles, so two loads side by side are both kept);
+#  * a circle that is clearly not wood: its inside is far greener (Lab a*) than the photo's median circle,
+#    as trees and some yard ground are.
+# Not caught: a cluster of false circles that touches the stack and is not green, such as the yard logs
+# behind a truck's corner. Only a bed region (or a person removing the marks) deals with those.
+_OFF_STACK_MIN_CIRCLES = 12  # fewer say too little about where the stack is
+_OFF_STACK_LINK = 0.5  # circles are linked when the gap is at most this share of their mean diameter
+_OFF_STACK_MAX_GROUP = 3  # a cut-off group of at most this many circles is dropped
+_OFF_STACK_MAIN_SHARE = 0.6  # the main body must hold this share of the circles for any to count as cut off
+_OFF_STACK_GREEN = 11.0  # Lab a* under the photo's median circle that is called not wood (real logs: 8 or less)
+
+
+def _cut_off_circles(candidates: list[_LogCandidate]) -> set[int]:
+    """Indexes of circles in a small group that does not touch the main body of the stack."""
+    count = len(candidates)
+    if count < _OFF_STACK_MIN_CIRCLES:
+        return set()
+    xy = np.array([c.center_xy for c in candidates], dtype=float)
+    diameter = np.array([c.diameter_px for c in candidates], dtype=float)
+    mean_d = 0.5 * (diameter[:, None] + diameter[None, :])
+    gap = np.hypot(xy[:, None, 0] - xy[None, :, 0], xy[:, None, 1] - xy[None, :, 1]) - mean_d
+    linked = (gap <= _OFF_STACK_LINK * mean_d) & ~np.eye(count, dtype=bool)
+    group = [-1] * count
+    sizes: list[int] = []
+    for start in range(count):
+        if group[start] >= 0:
+            continue
+        group[start] = len(sizes)
+        pending, size = [start], 0
+        while pending:
+            node = pending.pop()
+            size += 1
+            for other in np.nonzero(linked[node])[0]:
+                if group[other] < 0:
+                    group[other] = group[start]
+                    pending.append(int(other))
+        sizes.append(size)
+    main = int(np.argmax(sizes))
+    if sizes[main] < _OFF_STACK_MAIN_SHARE * count:
+        return set()
+    return {i for i in range(count) if group[i] != main and sizes[group[i]] <= _OFF_STACK_MAX_GROUP}
+
+
+def _interior_green(image_bgr: np.ndarray, candidates: list[_LogCandidate]) -> list[float]:
+    """Lab a* (red positive, green negative) of the inner 80% of each circle, on a photo shrunk to 1000 px."""
+    scale = min(1.0, 1000.0 / float(max(image_bgr.shape[:2])))
+    small = (
+        cv2.resize(image_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1.0 else image_bgr
+    )
+    a_star = cv2.cvtColor(small, cv2.COLOR_BGR2LAB)[:, :, 1].astype(np.float32) - 128.0
+    values: list[float] = []
+    for cand in candidates:
+        inside = np.zeros(a_star.shape, dtype=np.uint8)
+        cv2.circle(
+            inside,
+            (int(round(cand.center_xy[0] * scale)), int(round(cand.center_xy[1] * scale))),
+            max(2, int(round(0.4 * cand.diameter_px * scale))),
+            255,
+            -1,
+        )
+        picked = a_star[inside > 0]
+        values.append(float(picked.mean()) if picked.size else 0.0)
+    return values
 
 
 # --- Dim photos --------------------------------------------------------------------------------
@@ -533,7 +782,7 @@ _VOTE_MIN_SHORT_SIDE = 2400  # the half-size copy must still be about 1200 px; b
 _VOTE_MATCH = 0.4  # two circles are the same log when their centres are within this share of a diameter
 _VOTE_NEEDED = 2
 _VOTE_MIN_KEPT_SHARE = 0.8  # a vote that drops more than 20% of the photo's own circles is not trusted: the copies find too little to outvote it
-_CHECKS_KEPT_WHEN_REJECTED = ("too_dark", "low_resolution")  # photo checks that still show when no stack was found
+_CHECKS_KEPT_WHEN_REJECTED = ("too_dark", "low_resolution", "wrong_view")  # photo checks that still show when no stack was found
 
 
 def _vote_circles(
@@ -643,6 +892,11 @@ class RearAuditPipeline:
         self.model_skipped = False  # set when the model could not run on the last image
         self.circles_refined = 0  # circles whose size was refined on the last image
         self.circles_settled = 0  # circles the settling pass moved on the last image
+        self.circles_regrown = 0  # thin circles the regrow pass replaced on the last image
+        self.circles_off_stack = 0  # circles dropped for not being on the stack on the last image
+        self.circles_sam_moved = 0  # circles the SAM check moved onto their log's mask on the last image
+        self.circles_sam_added = 0  # logs the SAM check added on the last image
+        self.sam_check_ran = False  # whether SAM was asked on the last image
         self.exposure_gain = 1.0  # gain applied to a dim last image before the finders (1.0 = none)
         # What the vote over variants did on the last image; None when it did not run.
         self.consensus: Optional[dict[str, Any]] = None
@@ -738,6 +992,9 @@ class RearAuditPipeline:
     ) -> tuple[int, int, int, int]:
         """Estimate the stacked truck-bed ROI ``(x1, y1, x2, y2)`` in pixel coordinates."""
         height, width = image_shape
+        configured = self._bed_region_px(height, width)
+        if configured is not None:
+            return configured
         if len(primary_candidates) >= 3:
             xs = [c.center_xy[0] for c in primary_candidates]
             ys = [c.center_xy[1] for c in primary_candidates]
@@ -973,11 +1230,19 @@ class RearAuditPipeline:
         self,
         image_bgr: np.ndarray,
         primary_candidates: list[_LogCandidate],
+        region: Optional[tuple[int, int, int, int]] = None,
     ) -> tuple[list[_LogCandidate], bool]:
-        """Augment primary detections with non-overlapping Hough & contour candidates."""
+        """Augment primary detections with non-overlapping Hough & contour candidates.
+
+        ``region`` is the box to search, ``(x1, y1, x2, y2)``; by default it is worked out from the photo.
+        A mirrored or shrunk copy of a photo is given the original's box, mirrored or shrunk with it, so
+        that it looks at the same part of the scene and not at a part that merely sits at the same place.
+        """
         height, width = image_bgr.shape[:2]
-        roi_x1, roi_y1, roi_x2, roi_y2 = self._estimate_truck_region(
-            (height, width), primary_candidates
+        roi_x1, roi_y1, roi_x2, roi_y2 = (
+            region
+            if region is not None
+            else self._estimate_truck_region((height, width), primary_candidates)
         )
         roi_bgr = image_bgr[roi_y1:roi_y2, roi_x1:roi_x2]
         if roi_bgr.size == 0:
@@ -1029,7 +1294,125 @@ class RearAuditPipeline:
         combined = self._filter_oversized_edge_outliers(combined)
         combined = self._refine_circle_sizes(image_bgr, combined)
         combined = self._rescue_missed_logs(image_bgr, combined, raw_circles)
-        return self._settle_circle_sizes(image_bgr, combined), True
+        combined = self._settle_circle_sizes(image_bgr, combined)
+        combined = self._regrow_thin_circles(image_bgr, combined)
+        # Last, on the refined circles: the raw Hough circles are undersized and leave gaps that would make
+        # real logs at the edge of the stack look cut off.
+        return self._drop_off_stack_circles(image_bgr, combined), True
+
+    def _regrow_thin_circles(
+        self,
+        image_bgr: np.ndarray,
+        candidates: list[_LogCandidate],
+    ) -> list[_LogCandidate]:
+        """Replace a circle under the THIN limit by the bigger outline it sits inside, when there is one.
+
+        See the notes at ``_REGROW_METHODS``. The list keeps its logs and its order.
+        """
+        self.circles_regrown = 0
+        if not self.config.rear_audit.regrow_thin_circles or len(candidates) < _REFINE_MIN_EXISTING:
+            return candidates
+        med_d = float(np.median([c.diameter_px for c in candidates]))
+        med_r = 0.5 * med_d
+        if med_r <= 2.0:
+            return candidates
+        limit = float(self.config.rear_audit.thin_diameter_ratio) * med_d
+        thin = [i for i, c in enumerate(candidates) if c.method in _REGROW_METHODS and c.diameter_px < limit]
+        if not thin:
+            return candidates
+        prepared = _prepare_snap_image(image_bgr, candidates, med_r)
+        if prepared is None:
+            return candidates
+        smooth, sigma, x1, y1 = prepared
+
+        regrown = list(candidates)
+        for index in thin:
+            cand = regrown[index]
+            others = [o for k, o in enumerate(regrown) if k != index]
+            old_r = 0.5 * cand.diameter_px
+            old_cx, old_cy = cand.center_xy[0] - x1, cand.center_xy[1] - y1
+            old_cover = _rim_edge_cover(smooth, sigma, old_cx, old_cy, old_r)
+            best: Optional[_Outline] = None
+            for off_x, off_y in _REGROW_OFFSETS:
+                for share in _REGROW_START_RADII:
+                    found = _snap_outline(
+                        smooth, old_cx + off_x * med_r, old_cy + off_y * med_r, share * med_r, sigma
+                    )
+                    if (
+                        found is None
+                        or not (_REGROW_MIN_GROWTH * old_r <= found.radius <= _REGROW_MAX_SIZE * med_r)
+                        or found.edge_cover < min(old_cover + _REGROW_COVER_MARGIN, _REGROW_CLEAR_COVER)
+                        or math.hypot(found.center_xy[0] - old_cx, found.center_xy[1] - old_cy) + old_r
+                        > _REGROW_ENCLOSE * found.radius
+                        or not _outline_is_a_log(found, others, med_r, (x1, y1))
+                    ):
+                        continue
+                    if best is None or found.evidence > best.evidence:
+                        best = found
+            if best is None:
+                continue
+            moved = replace(
+                cand,
+                center_xy=(best.center_xy[0] + x1, best.center_xy[1] + y1),
+                diameter_px=2.0 * best.radius,
+                area_px=math.pi * best.radius**2,
+            )
+            if _is_overlapping_candidate(moved, others):
+                continue
+            regrown[index] = moved
+            self.circles_regrown += 1
+        return regrown
+
+    def _bed_region_px(self, height: int, width: int) -> Optional[tuple[int, int, int, int]]:
+        """The configured bed region ``(x1, y1, x2, y2)`` in pixels, or ``None`` when none is set."""
+        region = self.config.rear_audit.bed_region
+        if region is None:
+            return None
+        left, top, right, bottom = region
+        return (
+            int(round(left * width)),
+            int(round(top * height)),
+            int(round(right * width)),
+            int(round(bottom * height)),
+        )
+
+    def _drop_off_stack_circles(
+        self,
+        image_bgr: np.ndarray,
+        candidates: list[_LogCandidate],
+    ) -> list[_LogCandidate]:
+        """Take out shape-found circles that are not on the stack; see the notes at ``_OFF_STACK_MIN_CIRCLES``.
+
+        Only circles from the shape finders are judged, and only ever removed: nothing is moved or resized.
+        """
+        self.circles_off_stack = 0
+        height, width = image_bgr.shape[:2]
+        drop: set[int] = set()
+        region = self._bed_region_px(height, width)
+        if region is not None:
+            x1, y1, x2, y2 = region
+            drop |= {
+                i
+                for i, c in enumerate(candidates)
+                if c.method in _RIM_METHODS
+                and not (x1 <= c.center_xy[0] <= x2 and y1 <= c.center_xy[1] <= y2)
+            }
+        kept = [i for i in range(len(candidates)) if i not in drop]
+        if len(kept) >= _OFF_STACK_MIN_CIRCLES:
+            alive = [candidates[i] for i in kept]
+            drop |= {kept[j] for j in _cut_off_circles(alive) if alive[j].method in _RIM_METHODS}
+            kept = [i for i in range(len(candidates)) if i not in drop]
+        if len(kept) >= _OFF_STACK_MIN_CIRCLES:
+            alive = [candidates[i] for i in kept]
+            green = _interior_green(image_bgr, alive)
+            typical = float(np.median(green))
+            drop |= {
+                kept[j]
+                for j, value in enumerate(green)
+                if alive[j].method in _RIM_METHODS and value < typical - _OFF_STACK_GREEN
+            }
+        self.circles_off_stack = len(drop)
+        return [c for i, c in enumerate(candidates) if i not in drop] if drop else candidates
 
     def _settle_circle_sizes(
         self,
@@ -1230,10 +1613,14 @@ class RearAuditPipeline:
                 kept_seeds.append((seed[0], seed[1], seed[2], starts))
                 if len(kept_seeds) >= _RESCUE_MAX_SEEDS:
                     break
-        if not kept_seeds:
+        height, width = image_bgr.shape[:2]
+        # An edge log hangs off a log that is really on the stack: circles the off-stack filter will
+        # drop later (the truck's side wall) must not anchor one, or a wall of false circles grows.
+        on_stack = self._drop_off_stack_circles(image_bgr, existing)
+        edge_seeds = _edge_seeds(on_stack, med_r, (height, width))
+        if not kept_seeds and not edge_seeds:
             return existing
 
-        height, width = image_bgr.shape[:2]
         prepared = _prepare_snap_image(image_bgr, existing, med_r)
         if prepared is None:
             return existing
@@ -1244,6 +1631,11 @@ class RearAuditPipeline:
             for dx, dy in starts:
                 outline = _snap_outline(smooth, sx + dx * med_r - x1, sy + dy * med_r - y1, sr, sigma)
                 if outline is not None and _outline_is_a_log(outline, existing, med_r, (x1, y1)):
+                    outlines.append(outline)
+        for sx, sy in edge_seeds:
+            for dx, dy in _RESCUE_STARTS:
+                outline = _snap_outline(smooth, sx + dx * med_r - x1, sy + dy * med_r - y1, 0.9 * med_r, sigma)
+                if outline is not None and _outline_is_an_edge_log(outline, on_stack, med_r, (x1, y1)):
                     outlines.append(outline)
 
         image_area_px = float(height * width)
@@ -1282,6 +1674,131 @@ class RearAuditPipeline:
             if added >= limit:
                 break
         return combined
+
+    def _sam_check_circles(
+        self,
+        image_bgr: np.ndarray,
+        candidates: list[_LogCandidate],
+    ) -> list[_LogCandidate]:
+        """Move circles that sit off their log and add logs SAM sees that the finders missed; see ``_SAM_MIN_ROUNDNESS``.
+
+        Skipped (the list is returned as it came) when switched off, when there is no SAM, or for a
+        stack too small to reason about. SAM is asked once, for every circle centre and every spot a log
+        could be missing. Counts only ever change by the logs it adds.
+        """
+        if not self.config.rear_audit.sam_check:
+            return candidates
+        ask = getattr(self._detector, "masks_at_points", None)
+        stack = [c for c in candidates if c.method in _RIM_METHODS]
+        if ask is None or len(stack) < _SAM_MIN_EXISTING:
+            return candidates
+        med_d = float(np.median([c.diameter_px for c in stack]))
+        if med_d <= 4.0:
+            return candidates
+
+        height, width = image_bgr.shape[:2]
+        seeds = _free_space_seeds(stack) + _edge_seeds(stack, 0.5 * med_d, (height, width))
+        asked = stack[:_SAM_MAX_PROMPTS]
+        points = [c.center_xy for c in asked] + seeds[: max(0, _SAM_MAX_PROMPTS - len(asked))]
+        answer = ask(image_bgr, points)
+        if not (isinstance(answer, tuple) and len(answer) == 2 and isinstance(answer[0], np.ndarray)):
+            return candidates
+        masks, scale = answer
+        self.sam_check_ran = True
+        discs: list[Optional[_MaskDisc]] = []
+        for (x, y), mask in zip(points, masks):
+            found = _mask_disc(mask, x * scale, y * scale)
+            clean = found is not None and found.roundness >= _SAM_MIN_ROUNDNESS
+            discs.append(
+                _MaskDisc((found.center_xy[0] / scale, found.center_xy[1] / scale), found.diameter_px / scale, found.roundness)
+                if clean and found is not None
+                else None
+            )
+
+        prepared = _prepare_snap_image(image_bgr, stack, 0.5 * med_d)
+        image_area_px = float(height * width)
+
+        def on_rim(disc: _MaskDisc) -> tuple[tuple[float, float], float]:
+            """The disc's centre and diameter, settled onto the log's rim when that stays close to the disc."""
+            if prepared is None:
+                return disc.center_xy, disc.diameter_px
+            smooth, sigma, x1, y1 = prepared
+            outline = _snap_outline(
+                smooth, disc.center_xy[0] - x1, disc.center_xy[1] - y1, 0.5 * disc.diameter_px, sigma
+            )
+            if outline is not None:
+                centre = (outline.center_xy[0] + x1, outline.center_xy[1] + y1)
+                if (
+                    0.85 <= outline.radius / (0.5 * disc.diameter_px) <= 1.15
+                    and math.hypot(centre[0] - disc.center_xy[0], centre[1] - disc.center_xy[1]) <= 0.15 * disc.diameter_px
+                ):
+                    return centre, 2.0 * outline.radius
+            return disc.center_xy, disc.diameter_px
+
+        current = list(candidates)
+        low_move, high_move = _SAM_MOVE_SIZE_BAND
+        for index, circle in enumerate(asked):
+            disc = discs[index]
+            if disc is None or not (low_move * med_d <= disc.diameter_px <= high_move * med_d):
+                continue
+            shift = math.hypot(disc.center_xy[0] - circle.center_xy[0], disc.center_xy[1] - circle.center_xy[1])
+            if shift <= _SAM_MOVE_SHIFT * circle.diameter_px:
+                continue
+            if prepared is None:
+                continue
+            centre, diameter = on_rim(disc)
+            smooth, sigma, x1, y1 = prepared
+            new_cover = _rim_edge_cover(smooth, sigma, centre[0] - x1, centre[1] - y1, 0.5 * diameter)
+            old_cover = _rim_edge_cover(
+                smooth, sigma, circle.center_xy[0] - x1, circle.center_xy[1] - y1, 0.5 * circle.diameter_px
+            )
+            if new_cover < _SAM_MOVE_MIN_COVER or new_cover < old_cover + _SAM_MOVE_COVER_GAIN:
+                continue
+            moved = replace(circle, center_xy=centre, diameter_px=diameter, area_px=math.pi * (0.5 * diameter) ** 2)
+            others = [c for c in current if c is not circle]
+            if _is_overlapping_candidate(moved, others):
+                continue
+            current[current.index(circle)] = moved
+            self.circles_sam_moved += 1
+
+        placed = [c for c in current if c.method in _RIM_METHODS]
+        low_add, high_add = _SAM_ADD_SIZE_BAND
+        reach = _SAM_MAX_TOUCH_GAP * med_d
+        limit = max(2, int(_SAM_MAX_ADDED_SHARE * len(stack)))
+        offers = sorted(
+            (d for d in discs[len(asked):] if d is not None), key=lambda d: d.roundness, reverse=True
+        )
+        for disc in offers:
+            if self.circles_sam_added >= limit:
+                break
+            if not (low_add * med_d <= disc.diameter_px <= high_add * med_d):
+                continue
+            if not any(
+                math.hypot(c.center_xy[0] - disc.center_xy[0], c.center_xy[1] - disc.center_xy[1])
+                - 0.5 * c.diameter_px
+                - 0.5 * disc.diameter_px
+                <= reach
+                for c in placed
+            ):
+                continue
+            centre, diameter = on_rim(disc)
+            added = _LogCandidate(
+                center_xy=centre,
+                diameter_px=diameter,
+                circularity=disc.roundness,
+                area_px=math.pi * (0.5 * diameter) ** 2,
+                confidence=0.40,
+                method="rescue",
+                ring_support=disc.roundness,
+            )
+            if (
+                self._passes_geometry_filter(added.area_px, 1.0, image_area_px)
+                and not self._is_sky_like_patch(image_bgr, centre[0], centre[1], 0.5 * diameter)
+                and not _is_overlapping_candidate(added, current)
+            ):
+                current.append(added)
+                self.circles_sam_added += 1
+        return current
 
     def _augment_with_clahe_stack_pass(
         self,
@@ -1583,6 +2100,7 @@ class RearAuditPipeline:
         method_counts: dict[str, int],
         stack_rejected: bool = False,
         volume_cft: Optional[float] = None,
+        wrong_view: bool = False,
     ) -> np.ndarray:
         """Render numbered log circles/floor-pole boxes, size labels, and summary banner."""
         canvas = image_bgr.copy()
@@ -1672,7 +2190,11 @@ class RearAuditPipeline:
         if volume_cft is not None:
             banner_text += f" | Vol: {volume_cft:.1f} cft"
         if stack_rejected:
-            banner_text = f"Rear Audit [{session_id}] | No truck log stack found in this photo"
+            banner_text = (
+                f"Rear Audit [{session_id}] | Side view, no log ends to count: photograph the truck from behind"
+                if wrong_view
+                else f"Rear Audit [{session_id}] | No truck log stack found in this photo"
+            )
         banner_scale = min(0.85 * scale, (width - 24) / max(1.0, len(banner_text) * 11.5))
         banner_scale = max(0.38, banner_scale)
         banner_thickness = max(1, int(round(1.8 * scale)))
@@ -1721,6 +2243,11 @@ class RearAuditPipeline:
         self.model_skipped = False
         self.circles_refined = 0
         self.circles_settled = 0
+        self.circles_regrown = 0
+        self.circles_off_stack = 0
+        self.circles_sam_moved = 0
+        self.circles_sam_added = 0
+        self.sam_check_ran = False
         self.consensus = None
         # The model sees the photo as taken; only the shape finders get the brightened copy.
         finder_bgr, self.exposure_gain = self._detection_image(image_bgr)
@@ -1745,6 +2272,8 @@ class RearAuditPipeline:
             )
             if fallback_used and self._should_vote(finder_bgr, primary_candidates):
                 candidates = self._vote_over_variants(finder_bgr, candidates)
+            if fallback_used and not primary_candidates:
+                candidates = self._sam_check_circles(finder_bgr, candidates)
         else:
             candidates = primary_candidates
 
@@ -1782,15 +2311,24 @@ class RearAuditPipeline:
         unchanged. What happened is left in ``self.consensus`` for the report.
         """
         height, width = image_bgr.shape[:2]
-        refined, settled = self.circles_refined, self.circles_settled
+        refined, settled, regrown = self.circles_refined, self.circles_settled, self.circles_regrown
+        off_stack = self.circles_off_stack
 
-        mirrored, _ = self._augment_with_fallback(cv2.flip(image_bgr, 1), [])
+        # Each copy searches the same part of the scene as the photo: with a box that is fixed in the frame
+        # (it sits right of centre on the sample photos), a mirrored copy would otherwise lose the logs at
+        # the edge that moved out of it, and the runs would disagree for that reason alone.
+        x1, y1, x2, y2 = self._estimate_truck_region((height, width), [])
+        mirrored, _ = self._augment_with_fallback(
+            cv2.flip(image_bgr, 1), [], region=(width - x2, y1, width - x1, y2)
+        )
         mirrored = [
             replace(c, center_xy=(width - 1 - c.center_xy[0], c.center_xy[1]), mask=None)
             for c in mirrored
         ]
         half_image = cv2.resize(image_bgr, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
-        half, _ = self._augment_with_fallback(half_image, [])
+        half, _ = self._augment_with_fallback(
+            half_image, [], region=(x1 // 2, y1 // 2, max(x1 // 2 + 1, x2 // 2), max(y1 // 2 + 1, y2 // 2))
+        )
         # A half-size pixel i covers photo pixels 2i and 2i+1, so its centre is at 2i + 0.5.
         half = [
             replace(
@@ -1803,7 +2341,8 @@ class RearAuditPipeline:
             for c in half
         ]
         # The runs on the copies must not change what the photo's own run reported.
-        self.circles_refined, self.circles_settled = refined, settled
+        self.circles_refined, self.circles_settled, self.circles_regrown = refined, settled, regrown
+        self.circles_off_stack = off_stack
 
         counts = [len(original), len(mirrored), len(half)]
         kept, stats = _vote_circles([original, mirrored, half])
@@ -1967,7 +2506,18 @@ class RearAuditPipeline:
             fallback_used,
         ) = self._detect_ordered_candidates(image_bgr)
         looks_like_stack = primary_filtered_count > 0 or _looks_like_log_stack(stack_candidates)
-        stack_rejected = not (looks_like_stack or allow_non_stack)
+        # A side view shows the logs' long sides, not their ends: circles on it are not a count. Model
+        # detections are end faces by definition, so the view is only judged when the shape finders
+        # alone made the marks.
+        view_alignment = (
+            edge_alignment(
+                image_bgr, [(c.center_xy[0], c.center_xy[1], c.diameter_px) for c in stack_candidates]
+            )
+            if primary_filtered_count == 0
+            else None
+        )
+        wrong_view = view_alignment is not None and view_alignment >= MAX_EDGE_ALIGNMENT
+        stack_rejected = not allow_non_stack and (wrong_view or not looks_like_stack)
         if stack_rejected:
             stack_candidates = []
         # The rim measure and the floor poles look at the photo the way the finders did.
@@ -2015,6 +2565,7 @@ class RearAuditPipeline:
             board=board,
             board_expected=rear_cfg.reference_marker_cm is not None and bool(stack_candidates),
             has_other_scale=rear_cfg.pixel_to_cm is not None,
+            view_alignment=view_alignment,
         )
         consensus = self.consensus
         if (
@@ -2083,6 +2634,7 @@ class RearAuditPipeline:
             method_counts=method_counts,
             stack_rejected=stack_rejected,
             volume_cft=volume.total_cft if volume else None,
+            wrong_view=wrong_view,
         )
         if board is not None:
             for marker in board.markers:
@@ -2111,7 +2663,13 @@ class RearAuditPipeline:
                 "model_skipped": self.model_skipped,
                 "circles_refined": self.circles_refined,
                 "circles_settled": self.circles_settled,
+                "circles_regrown": self.circles_regrown,
+                "circles_off_stack": self.circles_off_stack,
+                "sam_check": self.sam_check_ran,
+                "circles_sam_moved": self.circles_sam_moved,
+                "circles_sam_added": self.circles_sam_added,
                 "looks_like_stack": looks_like_stack,
+                "view_alignment": None if view_alignment is None else round(view_alignment, 3),
                 "stack_rejected": stack_rejected,
                 # What to fix if the photo should be taken again (blur, dark, cut off, no board).
                 "photo_checks": [check.model_dump() for check in reported_checks],

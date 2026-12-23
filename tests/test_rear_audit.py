@@ -19,10 +19,17 @@ from src.rear_audit import (
     _EXPOSURE_FLOOR_GREY,
     _EXPOSURE_MAX_GAIN,
     _LogCandidate,
+    _OFF_STACK_GREEN,
+    _OFF_STACK_MIN_CIRCLES,
     _Outline,
     _RESCUE_STARTS,
+    _mask_disc,
+    _edge_seeds,
+    _outline_is_an_edge_log,
     _lift_exposure,
     _looks_like_log_stack,
+    _cut_off_circles,
+    _interior_green,
     _vote_circles,
     _polish_outline,
     _free_space_seeds,
@@ -129,10 +136,11 @@ def test_rear_audit_pipeline_detects_thin_logs_and_writes_outputs(tmp_path: Path
     assert parsed["metadata"]["hybrid_fallback_used"] is False
 
 
-def _grid_scene(missing_log: bool) -> tuple[np.ndarray, list[_LogCandidate]]:
+def _grid_scene(missing_log: bool, middle_shade: int = 95) -> tuple[np.ndarray, list[_LogCandidate]]:
     """A 3x3 grid of lit log ends on dark gaps. The middle one is a faint log or an empty gap.
 
-    Returns the photo and the eight outer logs as already-accepted candidates.
+    Returns the photo and the eight outer logs as already-accepted candidates. ``middle_shade`` is
+    the brightness of the middle log (the outer ones are 150; the gaps are 28).
     """
     image = np.full((700, 700, 3), 28, dtype=np.uint8)
     radius, centres = 70, [(160 + 170 * i, 160 + 170 * j) for j in range(3) for i in range(3)]
@@ -141,7 +149,7 @@ def _grid_scene(missing_log: bool) -> tuple[np.ndarray, list[_LogCandidate]]:
         is_middle = (cx, cy) == (330, 330)
         if is_middle and not missing_log:
             continue  # an empty gap
-        shade = 95 if is_middle else 150  # the middle log is dimmer, so the circle finders skip it
+        shade = middle_shade if is_middle else 150  # the middle log is dimmer, so the circle finders skip it
         cv2.circle(image, (cx, cy), radius, (shade * 0.8, shade * 0.9, shade), -1, cv2.LINE_AA)
         cv2.circle(image, (cx, cy), 48, (shade * 0.6, shade * 0.7, shade * 0.8), 2, cv2.LINE_AA)  # growth ring
         if not is_middle:
@@ -226,9 +234,375 @@ def test_rescue_finds_a_dim_log_at_the_edge_of_the_stack(monkeypatch: pytest.Mon
     assert math.hypot(added[0].center_xy[0] - 330, added[0].center_xy[1] - 500) < 12
     assert added[0].diameter_px == pytest.approx(140.0, rel=0.15)
 
-    # With only the usual few starts the snap does not reach this log, so the grid is what finds it.
+    # With only the usual few starts the snap does not reach this log, so the grid is what finds it
+    # (the separate outer-edge search would find this clear log too, so it is switched off here).
     monkeypatch.setattr("src.rear_audit._RESCUE_EDGE_STARTS", _RESCUE_STARTS)
+    monkeypatch.setattr("src.rear_audit._edge_seeds", lambda *args: [])
     assert _rescue_pipeline()._rescue_missed_logs(image, list(existing), []) == existing
+
+
+def _outer_log_scene(shade: int = 150, radius: int = 70, centre_x: int = 670) -> tuple[np.ndarray, list[_LogCandidate]]:
+    """A 3x3 grid of accepted logs with one more log outside the stack, in the middle row.
+
+    The extra log touches the right-hand log and has nothing else around it, so it is open on three
+    sides: the usual rescue checks refuse a log like that, and no hole peak forms next to it.
+    """
+    image, existing = _grid_scene(missing_log=False)
+    image = np.pad(image, ((0, 0), (0, 200), (0, 0)), constant_values=28)
+    cv2.circle(image, (centre_x, 330), radius, (shade * 0.8, shade * 0.9, shade), -1, cv2.LINE_AA)
+    cv2.circle(image, (centre_x, 330), int(0.69 * radius), (shade * 0.6, shade * 0.7, shade * 0.8), 2, cv2.LINE_AA)
+    return cv2.GaussianBlur(image, (0, 0), 1.2), existing
+
+
+def test_rescue_finds_a_log_on_the_outer_edge_of_the_stack() -> None:
+    """A clear log beside the stack, open on three sides, is added; the accepted logs stay as they were."""
+    image, existing = _outer_log_scene()
+    rescued = _rescue_pipeline()._rescue_missed_logs(image, list(existing), [])
+
+    assert len(rescued) == len(existing) + 1
+    assert all(a is b for a, b in zip(rescued, existing))
+    added = rescued[-1]
+    assert added.method == "rescue"
+    assert math.hypot(added.center_xy[0] - 670, added.center_xy[1] - 330) < 12
+    assert added.diameter_px == pytest.approx(140.0, rel=0.15)
+
+
+def test_rescue_adds_nothing_beside_the_stack_when_no_log_is_there() -> None:
+    image, existing = _outer_log_scene(radius=1)  # a dot, not a log
+    assert _rescue_pipeline()._rescue_missed_logs(image, list(existing), []) == existing
+
+
+def test_edge_rescue_ignores_a_log_of_the_wrong_size() -> None:
+    """A log one and a half times the others, touching the stack, is not one of this load's logs."""
+    image, existing = _outer_log_scene(radius=105, centre_x=705)
+    assert _rescue_pipeline()._rescue_missed_logs(image, list(existing), []) == existing
+
+
+def test_edge_rescue_ignores_a_faint_log_beside_the_stack() -> None:
+    """The outer edge is held to a clearer outline than the inside of the stack."""
+    image, existing = _outer_log_scene(shade=52)
+    assert _rescue_pipeline()._rescue_missed_logs(image, list(existing), []) == existing
+
+
+def test_edge_rescue_is_not_anchored_on_circles_the_off_stack_filter_drops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A circle on the truck's side wall must not let a chain of circles grow from it."""
+    image, existing = _outer_log_scene()
+    beside = next(c for c in existing if c.center_xy == (500.0, 330.0))  # the only log the extra one touches
+    pipeline = _rescue_pipeline()
+    monkeypatch.setattr(
+        pipeline, "_drop_off_stack_circles", lambda img, cands: [c for c in cands if c is not beside]
+    )
+    assert pipeline._rescue_missed_logs(image, list(existing), []) == existing
+
+
+def _clear_outline(**changes: float) -> _Outline:
+    fields = dict(center_xy=(670.0, 330.0), radius=70.0, edge_cover=0.8, lit_face=0.8, fit_rms=0.05)
+    fields.update(changes)
+    return _Outline(**fields)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"radius": 55.0},  # under 0.8x the median radius
+        {"radius": 85.0},  # over 1.2x
+        {"edge_cover": 0.55, "lit_face": 0.95},  # evidence fine, rim cover under 0.6
+        {"edge_cover": 0.95, "lit_face": 0.35},  # evidence fine, lit face under 0.4
+        {"edge_cover": 0.6, "lit_face": 0.45},  # cover and lit face pass, evidence 0.525 is under 0.55
+        {"fit_rms": 0.09},  # not round enough
+        {"center_xy": (760.0, 330.0)},  # a gap of 50 px to the log it should touch (limit 35)
+    ],
+)
+def test_edge_log_check_refuses_each_weak_measure(changes: dict[str, float]) -> None:
+    _, existing = _outer_log_scene()
+    assert _outline_is_an_edge_log(_clear_outline(), existing, 70.0, (0, 0))
+    assert not _outline_is_an_edge_log(_clear_outline(**changes), existing, 70.0, (0, 0))
+
+
+def test_edge_log_check_does_not_limit_the_open_sector() -> None:
+    """The outline above is open on three sides, which the inside-the-stack check would refuse."""
+    _, existing = _outer_log_scene()
+    from src.rear_audit import _open_sector_deg
+
+    assert _open_sector_deg(670.0, 330.0, 70.0, existing, 140.0) > 200.0
+    assert _outline_is_an_edge_log(_clear_outline(), existing, 70.0, (0, 0))
+
+
+def test_edge_log_check_reads_centres_in_the_photo_not_the_crop() -> None:
+    """The snap works on a crop; the offset puts the outline back in photo coordinates."""
+    _, existing = _outer_log_scene()
+    far_right = [replace(c, center_xy=(c.center_xy[0] + 1000.0, c.center_xy[1])) for c in existing]
+    in_crop = _clear_outline()  # centre (670, 330) in the crop, so (1670, 330) in the photo
+    assert _outline_is_an_edge_log(in_crop, far_right, 70.0, (1000, 0))
+    assert not _outline_is_an_edge_log(in_crop, far_right, 70.0, (0, 0))
+
+
+def test_edge_seeds_sit_in_free_space_inside_the_photo() -> None:
+    _, existing = _grid_scene(missing_log=True)
+    seeds = _edge_seeds(existing, 70.0, (700, 700))
+    assert seeds
+    for x, y in seeds:
+        assert 0 <= x < 700 and 0 <= y < 700
+        gaps = [math.hypot(x - c.center_xy[0], y - c.center_xy[1]) - 70.0 for c in existing]
+        assert min(gaps) >= 35.0 - 1e-6  # half a radius clear of every accepted log
+    # nearby seeds are merged
+    assert all(math.hypot(a[0] - b[0], a[1] - b[1]) > 35.0 for i, a in enumerate(seeds) for b in seeds[i + 1 :])
+
+
+def test_edge_seeds_are_capped(monkeypatch: pytest.MonkeyPatch) -> None:
+    _, existing = _grid_scene(missing_log=True)
+    monkeypatch.setattr("src.rear_audit._EDGE_MAX_SEEDS", 5)
+    assert len(_edge_seeds(existing, 70.0, (700, 700))) == 5
+
+
+def _disc_mask(shape_hw: tuple[int, int], scale: float, x: float, y: float, diameter: float) -> np.ndarray:
+    """A filled disc on a canvas ``scale`` times the photo's size (what SAM hands back)."""
+    mask = np.zeros((round(shape_hw[0] * scale), round(shape_hw[1] * scale)), dtype=np.uint8)
+    cv2.circle(mask, (round(x * scale), round(y * scale)), max(1, round(0.5 * diameter * scale)), 1, -1)
+    return mask
+
+
+class _SamStub:
+    """Answers the point prompts like SAM: each point gets the first prepared mask that holds it."""
+
+    def __init__(self, masks: list[np.ndarray], scale: float = 0.5) -> None:
+        self._masks, self.scale, self.calls, self.points = masks, scale, 0, []
+
+    def segment_rear_logs(self, image_bgr: np.ndarray, conf=None) -> DetectionOutput:
+        return DetectionOutput.empty(*image_bgr.shape[:2])  # the model finds no log ends
+
+    def masks_at_points(self, image_bgr: np.ndarray, points, long_side: int = 1024):
+        self.calls += 1
+        self.points = list(points)
+        out = np.zeros((len(points),) + self._masks[0].shape, dtype=np.uint8)
+        for k, (x, y) in enumerate(points):
+            for mask in self._masks:
+                row, col = round(y * self.scale), round(x * self.scale)
+                if 0 <= row < mask.shape[0] and 0 <= col < mask.shape[1] and mask[row, col]:
+                    out[k] = mask
+                    break
+        return out, self.scale
+
+
+def _sam_pipeline(masks: list[np.ndarray] | None) -> tuple[RearAuditPipeline, _SamStub | None]:
+    pipeline = _rescue_pipeline()
+    stub = None if masks is None else _SamStub(masks)
+    if stub is not None:
+        pipeline.detector = stub  # type: ignore[assignment]
+    return pipeline, stub
+
+
+def test_mask_disc_reads_centre_size_and_roundness_of_the_piece_under_the_point() -> None:
+    mask = _disc_mask((400, 400), 1.0, 150, 120, 100)
+    cv2.circle(mask, (330, 300), 30, 1, -1)  # another piece, not under the point
+    disc = _mask_disc(mask, 150, 120)
+    assert disc is not None
+    assert disc.center_xy == pytest.approx((150, 120), abs=1.0)
+    assert disc.diameter_px == pytest.approx(100, rel=0.03)
+    assert disc.roundness > 0.97
+    assert _mask_disc(mask, 250, 250) is None  # a point outside every mask
+    assert _mask_disc(mask, 900, 900) is None  # or outside the photo
+    tiny = np.zeros((50, 50), dtype=np.uint8)
+    tiny[10:13, 10:13] = 1
+    assert _mask_disc(tiny, 11, 11) is None  # a speck is not a log
+
+
+def test_mask_disc_scores_a_mask_with_a_tail_or_a_flat_cut_as_not_round() -> None:
+    tail = _disc_mask((400, 400), 1.0, 150, 150, 100)
+    tail[140:160, 150:380] = 1
+    cut = _disc_mask((400, 400), 1.0, 150, 150, 100)
+    cut[165:, :] = 0
+    for mask in (tail, cut):
+        disc = _mask_disc(mask, 150, 140)
+        assert disc is not None and disc.roundness < 0.85
+
+
+def test_sam_check_adds_a_clean_round_log_the_finders_missed() -> None:
+    image, existing = _grid_scene(missing_log=True)
+    pipeline, stub = _sam_pipeline([_disc_mask((700, 700), 0.5, 330, 330, 140)])
+    result = pipeline._sam_check_circles(image, list(existing))
+
+    assert len(result) == len(existing) + 1
+    assert all(a is b for a, b in zip(result, existing))
+    added = result[-1]
+    assert added.method == "rescue"
+    assert math.hypot(added.center_xy[0] - 330, added.center_xy[1] - 330) < 10
+    assert added.diameter_px == pytest.approx(140.0, rel=0.15)
+    assert (pipeline.circles_sam_added, pipeline.circles_sam_moved, pipeline.sam_check_ran) == (1, 0, True)
+    assert stub is not None and stub.calls == 1 and len(stub.points) >= len(existing)  # every centre was asked
+
+
+def test_sam_check_moves_a_circle_that_sits_off_its_log_and_leaves_the_rest() -> None:
+    image, existing = _grid_scene(missing_log=False)
+    off = replace(existing[0], center_xy=(existing[0].center_xy[0], existing[0].center_xy[1] + 40.0))  # 0.29 diameters
+    drawn = [off] + existing[1:]
+    pipeline, _ = _sam_pipeline([_disc_mask((700, 700), 0.5, 160, 160, 140)])
+    result = pipeline._sam_check_circles(image, list(drawn))
+
+    assert len(result) == len(drawn)
+    assert all(a is b for a, b in zip(result[1:], drawn[1:])) or {id(c) for c in result[1:]} <= {id(c) for c in drawn}
+    moved = next(c for c in result if abs(c.center_xy[0] - 160) < 12 and abs(c.center_xy[1] - 160) < 12)
+    assert moved.diameter_px == pytest.approx(140.0, rel=0.15)
+    assert (pipeline.circles_sam_moved, pipeline.circles_sam_added) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    ("new_cover", "old_cover", "moves"),
+    [(0.9, 0.5, True), (0.7, 0.3, False), (0.9, 0.8, False)],  # weak new rim; new rim not clearly better than the old
+)
+def test_sam_check_moves_a_circle_only_when_the_image_backs_the_new_place(
+    new_cover: float, old_cover: float, moves: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image, existing = _grid_scene(missing_log=False)
+    off = replace(existing[0], center_xy=(existing[0].center_xy[0], existing[0].center_xy[1] + 40.0))
+    drawn = [off] + existing[1:]
+    answers = iter([new_cover, old_cover])  # the new place is measured first, then the circle it would replace
+    monkeypatch.setattr("src.rear_audit._rim_edge_cover", lambda *args: next(answers))
+    pipeline, _ = _sam_pipeline([_disc_mask((700, 700), 0.5, 160, 160, 140)])
+    result = pipeline._sam_check_circles(image, list(drawn))
+    assert (result != drawn) is moves
+    assert pipeline.circles_sam_moved == (1 if moves else 0)
+
+
+def test_sam_check_does_not_move_a_circle_onto_a_mask_that_is_not_a_log_of_this_load() -> None:
+    """A clean disc twice the usual size is a gap or a bundle, not the log this circle was drawn on."""
+    image, existing = _grid_scene(missing_log=False)
+    off = replace(existing[0], center_xy=(existing[0].center_xy[0], existing[0].center_xy[1] + 40.0))
+    drawn = [off] + existing[1:]
+    pipeline, _ = _sam_pipeline([_disc_mask((700, 700), 0.5, 160, 160, 280)])
+    assert pipeline._sam_check_circles(image, list(drawn)) == drawn
+
+
+def test_sam_check_does_not_move_a_circle_into_its_neighbour() -> None:
+    image, existing = _grid_scene(missing_log=False)
+    off = replace(existing[0], center_xy=(existing[0].center_xy[0], existing[0].center_xy[1] + 40.0))
+    drawn = [off] + existing[1:]
+    pipeline, _ = _sam_pipeline([_disc_mask((700, 700), 0.5, 245, 160, 140)])  # half way to the next log
+    assert pipeline._sam_check_circles(image, list(drawn)) == drawn
+
+
+def test_sam_check_adds_no_more_than_its_share_of_the_stack() -> None:
+    image = np.full((900, 900, 3), 28, dtype=np.uint8)
+    centres = [(160 + 170 * i, 160 + 170 * j) for j in range(4) for i in range(4)]
+    missing = {(330, 330), (500, 500), (330, 500)}
+    existing, masks = [], []
+    for cx, cy in centres:
+        cv2.circle(image, (cx, cy), 70, (120, 135, 150), -1, cv2.LINE_AA)
+        if (cx, cy) in missing:
+            masks.append(_disc_mask((900, 900), 0.5, cx, cy, 140))
+        else:
+            existing.append(_LogCandidate((float(cx), float(cy)), 140.0, 0.9, math.pi * 70 * 70, 0.45, "hough"))
+    pipeline, _ = _sam_pipeline(masks)
+    result = pipeline._sam_check_circles(image, list(existing))
+    assert len(existing) == 13
+    assert pipeline.circles_sam_added == 2 == len(result) - len(existing)  # 15% of 13 is 1, and at least 2 are allowed
+
+
+def test_sam_check_leaves_a_circle_alone_when_it_is_only_a_little_off_or_the_wrong_size() -> None:
+    image, existing = _grid_scene(missing_log=False)
+    nudged = replace(existing[0], center_xy=(existing[0].center_xy[0], existing[0].center_xy[1] + 20.0))  # 0.14
+    drawn = [nudged] + existing[1:]
+    pipeline, _ = _sam_pipeline([_disc_mask((700, 700), 0.5, 160, 160, 140)])
+    assert pipeline._sam_check_circles(image, list(drawn)) == drawn
+    assert pipeline.circles_sam_moved == 0
+
+    # The mask is 15% bigger than the circle, centred on it: the size is not taken from the mask.
+    pipeline, _ = _sam_pipeline([_disc_mask((700, 700), 0.5, 160, 160, 161)])
+    assert pipeline._sam_check_circles(image, list(existing)) == existing
+
+
+def test_sam_check_ignores_a_mask_that_is_not_a_clean_disc() -> None:
+    image, existing = _grid_scene(missing_log=True)
+    ragged = _disc_mask((700, 700), 0.5, 330, 330, 140)
+    ragged[160:172, 165:300] = 1  # a tail along a neighbour, as a mask bleeding into a log's side does
+    disc = _mask_disc(ragged, 165, 165)
+    assert disc is not None and disc.roundness < 0.85
+    pipeline, _ = _sam_pipeline([ragged])
+    assert pipeline._sam_check_circles(image, list(existing)) == existing
+
+    off = replace(existing[0], center_xy=(existing[0].center_xy[0], existing[0].center_xy[1] + 40.0))
+    drawn = [off] + existing[1:]
+    flat = _disc_mask((700, 700), 0.5, 160, 160, 140)
+    flat[: flat.shape[0] // 2 - 20, :] = 0  # cut off by something in front
+    pipeline, _ = _sam_pipeline([flat])
+    assert pipeline._sam_check_circles(image, list(drawn)) == drawn
+
+
+@pytest.mark.parametrize("diameter", [80.0, 108.0, 180.0, 210.0])
+def test_sam_check_does_not_add_a_mask_of_the_wrong_size(diameter: float, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("src.rear_audit._SAM_MAX_TOUCH_GAP", 5.0)  # so that only the size can refuse it
+    image, existing = _grid_scene(missing_log=True)
+    pipeline, _ = _sam_pipeline([_disc_mask((700, 700), 0.5, 330, 330, diameter)])
+    assert pipeline._sam_check_circles(image, list(existing)) == existing
+
+
+@pytest.mark.parametrize("diameter", [115.0, 172.0])
+def test_sam_check_adds_a_mask_at_the_edges_of_the_size_band(diameter: float, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("src.rear_audit._SAM_MAX_TOUCH_GAP", 5.0)
+    image, existing = _grid_scene(missing_log=True)
+    pipeline, _ = _sam_pipeline([_disc_mask((700, 700), 0.5, 330, 330, diameter)])
+    assert len(pipeline._sam_check_circles(image, list(existing))) == len(existing) + 1
+
+
+def test_sam_check_does_not_add_a_mask_that_lies_over_accepted_logs() -> None:
+    image, existing = _grid_scene(missing_log=True)
+    over = _disc_mask((700, 700), 0.5, 250, 160, 140)  # between two accepted logs, on both
+    over |= _disc_mask((700, 700), 0.5, 160, 160, 140)
+    pipeline, _ = _sam_pipeline([_disc_mask((700, 700), 0.5, 250, 160, 140)])
+    assert pipeline._sam_check_circles(image, list(existing)) == existing
+
+
+def test_sam_check_adds_only_a_log_that_touches_the_stack(monkeypatch: pytest.MonkeyPatch) -> None:
+    image, existing = _grid_scene(missing_log=True)
+    masks = [_disc_mask((700, 700), 0.5, 330, 330, 140)]
+    pipeline, _ = _sam_pipeline(masks)
+    assert len(pipeline._sam_check_circles(image, list(existing))) == len(existing) + 1
+    monkeypatch.setattr("src.rear_audit._SAM_MAX_TOUCH_GAP", 0.05)  # the gaps to its neighbours are 30 px
+    pipeline, _ = _sam_pipeline(masks)
+    assert pipeline._sam_check_circles(image, list(existing)) == existing
+
+
+def test_sam_check_is_skipped_without_sam_when_off_or_for_a_small_stack() -> None:
+    image, existing = _grid_scene(missing_log=True)
+    mask = [_disc_mask((700, 700), 0.5, 330, 330, 140)]
+
+    pipeline, _ = _sam_pipeline(None)  # the mock detector has no masks_at_points
+    assert pipeline._sam_check_circles(image, existing) is existing
+    assert pipeline.sam_check_ran is False
+
+    class _NoAnswer:
+        def masks_at_points(self, *args, **kwargs):
+            return None  # SAM not loaded, or it failed
+
+    pipeline, _ = _sam_pipeline(None)
+    pipeline.detector = _NoAnswer()  # type: ignore[assignment]
+    assert pipeline._sam_check_circles(image, existing) is existing
+
+    pipeline, stub = _sam_pipeline(mask)
+    pipeline.config.rear_audit.sam_check = False
+    assert pipeline._sam_check_circles(image, existing) is existing
+    assert stub is not None and stub.calls == 0
+
+    pipeline, stub = _sam_pipeline(mask)
+    seven = existing[:7]
+    assert pipeline._sam_check_circles(image, seven) is seven
+    assert stub is not None and stub.calls == 0
+
+
+def test_the_audit_asks_sam_once_after_the_count_is_settled(monkeypatch: pytest.MonkeyPatch) -> None:
+    image, existing = _grid_scene(missing_log=True)
+    pipeline, stub = _sam_pipeline([_disc_mask((700, 700), 0.5, 330, 330, 140)])
+    pipeline.config.rear_audit.consensus_vote = False
+    pipeline.enable_hybrid_fallback = True
+    monkeypatch.setattr(pipeline, "_augment_with_fallback", lambda img, primary, region=None: (list(existing), True))
+
+    ordered, *_ = pipeline._detect_ordered_candidates(image)
+
+    assert len(ordered) == len(existing) + 1
+    assert stub is not None and stub.calls == 1
+    assert (pipeline.circles_sam_added, pipeline.sam_check_ran) == (1, True)
+    pipeline._detect_ordered_candidates(image)  # the counters belong to one photo
+    assert pipeline.circles_sam_added == 1
 
 
 def test_polish_moves_an_outline_stuck_off_centre_onto_the_log() -> None:
@@ -428,6 +802,120 @@ def test_settle_does_not_run_away_from_the_size_it_started_with(monkeypatch) -> 
     assert settled[0] is drawn[0] and pipeline.circles_settled == 0  # the rim is beyond the limit, so it stays
 
 
+def _log_with_an_off_centre_ring(middle_shade: int = 95) -> tuple[np.ndarray, list[_LogCandidate]]:
+    """The grid scene's middle log (ringed by eight others), with a strong ring inside it, off to one side.
+
+    Returns the photo and the circle drawn on that ring, 88 px across, first in the list, then the eight
+    outer logs. The ring is a clean round edge, so every check passes it, but the log's own rim (140 px
+    across, centred at (330, 330)) is out of one snap's reach and its centre is 24 px away.
+    """
+    image, logs = _grid_scene(missing_log=True, middle_shade=middle_shade)
+    ring = tuple(0.35 * c for c in (middle_shade * 0.8, middle_shade * 0.9, middle_shade))  # darker than the face
+    cv2.circle(image, (350, 316), 44, ring, 3, cv2.LINE_AA)
+    thin = _LogCandidate((350.0, 316.0), 88.0, 0.9, math.pi * 44.0**2, 0.45, "hough")
+    return cv2.GaussianBlur(image, (0, 0), 1.0), [thin] + logs
+
+
+def test_regrow_replaces_a_thin_circle_on_an_inner_ring_with_the_log_it_sits_in() -> None:
+    """The thin circle is 0.63x the typical size and off-centre; the bigger, clearer outline it sits in wins."""
+    image, drawn = _log_with_an_off_centre_ring()
+    pipeline = _rescue_pipeline()
+    settled = pipeline._settle_circle_sizes(image, list(drawn))
+    assert settled[0].diameter_px < 105.0  # settling cannot reach it: the thin limit is 0.75 x 140
+
+    regrown = pipeline._regrow_thin_circles(image, list(settled))
+
+    assert regrown[0].diameter_px == pytest.approx(140.0, rel=0.04)
+    assert math.hypot(regrown[0].center_xy[0] - 330.0, regrown[0].center_xy[1] - 330.0) < 6.0
+    assert regrown[0].area_px == pytest.approx(math.pi * (regrown[0].diameter_px / 2) ** 2)
+    assert pipeline.circles_regrown == 1
+    assert all(a is b for a, b in zip(regrown[1:], settled[1:]))  # no other log is touched
+
+
+def test_regrow_never_changes_which_logs_there_are() -> None:
+    image, drawn = _log_with_an_off_centre_ring()
+    regrown = _rescue_pipeline()._regrow_thin_circles(image, list(drawn))
+
+    assert len(regrown) == len(drawn)
+    assert [c.method for c in regrown] == [c.method for c in drawn]
+
+
+def test_regrow_keeps_the_thin_circle_when_the_bigger_outline_is_fainter_than_it() -> None:
+    """A faint outer rim around a crisp ring is no reason to leave the ring: the bigger outline must be clearer."""
+    # the middle log stands out from the gap a little less, so its rim is about 0.86 clear: a clear rim
+    # (the rescue would accept it) but fainter than the ring's 1.0, and under the 0.9 that counts as very clear
+    image, drawn = _log_with_an_off_centre_ring(middle_shade=71)
+    pipeline = _rescue_pipeline()
+    regrown = pipeline._regrow_thin_circles(image, list(drawn))
+
+    assert regrown[0] is drawn[0] and pipeline.circles_regrown == 0
+
+
+def test_regrow_does_not_grow_a_thin_circle_onto_an_outline_that_does_not_enclose_it() -> None:
+    """A circle straddling a big log's rim is not a ring inside that log, so it is not swapped for the log."""
+    image, logs = _grid_scene(missing_log=True)
+    cv2.circle(image, (375, 330), 34, (27, 31, 35), 3, cv2.LINE_AA)  # reaches 79 px from the log's centre; 1.1 x 70 = 77
+    image = cv2.GaussianBlur(image, (0, 0), 1.0)
+    straddling = _LogCandidate((375.0, 330.0), 68.0, 0.9, math.pi * 34.0**2, 0.45, "hough")
+    pipeline = _rescue_pipeline()
+    regrown = pipeline._regrow_thin_circles(image, [straddling] + logs)
+
+    assert regrown[0] is straddling and pipeline.circles_regrown == 0
+
+
+def test_regrow_leaves_a_log_that_is_really_small_alone() -> None:
+    """A small log in a dark gap has no bigger outline around it, so it keeps the size it was read at."""
+    image, logs = _grid_scene(missing_log=False)
+    cv2.circle(image, (330, 330), 45, (120, 135, 150), -1, cv2.LINE_AA)
+    cv2.circle(image, (330, 330), 30, (95, 105, 120), 2, cv2.LINE_AA)
+    image = cv2.GaussianBlur(image, (0, 0), 1.2)
+    small = _LogCandidate((330.0, 330.0), 90.0, 0.9, math.pi * 45.0**2, 0.45, "hough")
+    drawn = logs + [small]
+    pipeline = _rescue_pipeline()
+    regrown = pipeline._regrow_thin_circles(image, list(drawn))
+
+    assert regrown[-1] is small and pipeline.circles_regrown == 0
+
+
+def test_regrow_only_looks_at_circles_under_the_thin_limit() -> None:
+    """A circle at 0.8x the typical size is not THIN, so it is not searched even though a bigger outline exists."""
+    image, drawn = _log_with_an_off_centre_ring()
+    cv2.circle(image, (340, 324), 56, (40, 45, 50), 3, cv2.LINE_AA)  # a clean ring 112 px across: 0.8 x 140
+    ring = replace(drawn[0], center_xy=(340.0, 324.0), diameter_px=112.0, area_px=math.pi * 56.0**2)
+    pipeline = _rescue_pipeline()
+    regrown = pipeline._regrow_thin_circles(image, [ring] + drawn[1:])
+
+    assert regrown[0] is ring and pipeline.circles_regrown == 0
+
+
+def test_regrow_leaves_model_masks_and_floor_poles_alone() -> None:
+    image, drawn = _log_with_an_off_centre_ring()
+    for method in ("primary", "floor_pole"):
+        thin = replace(drawn[0], method=method)
+        regrown = _rescue_pipeline()._regrow_thin_circles(image, [thin] + drawn[1:])
+        assert regrown[0] is thin
+
+
+def test_regrow_can_be_switched_off() -> None:
+    image, drawn = _log_with_an_off_centre_ring()
+    pipeline = _rescue_pipeline()
+    pipeline.config.rear_audit.regrow_thin_circles = False
+    regrown = pipeline._regrow_thin_circles(image, list(drawn))
+
+    assert all(a is b for a, b in zip(regrown, drawn)) and pipeline.circles_regrown == 0
+
+
+def test_regrow_does_not_push_a_circle_into_its_neighbour() -> None:
+    """A bigger outline that would run into the next circle is dropped, so the thin circle stays."""
+    image, drawn = _log_with_an_off_centre_ring()
+    twin = replace(drawn[1], center_xy=(390.0, 386.0))  # a circle where the log's own rim would run
+    crowded = [drawn[0], twin] + drawn[2:]
+    pipeline = _rescue_pipeline()
+    regrown = pipeline._regrow_thin_circles(image, list(crowded))
+
+    assert regrown[0] is crowded[0] and pipeline.circles_regrown == 0
+
+
 def test_prepare_snap_image_covers_the_stack_with_an_offset() -> None:
     """The image handed to the snapping is a crop of the stack; the offsets say where it sits."""
     image, logs = _grid_scene(missing_log=True)
@@ -546,6 +1034,7 @@ def test_rear_audit_hybrid_fallback_detects_circles_when_primary_empty(tmp_path:
     assert report.total_count >= 3
     assert report.metadata["detection_method"]["primary"] == 0
     assert report.metadata["circles_settled"] >= 0  # the settling pass reports how many circles it moved
+    assert report.metadata["circles_regrown"] >= 0  # and the regrow pass how many thin circles it replaced
     assert (
         report.metadata["detection_method"]["hough"]
         + report.metadata["detection_method"]["contour"]
@@ -749,8 +1238,9 @@ def _vote_pipeline(tmp_path: Path, monkeypatch, runs: list[list[_LogCandidate]])
     )
     queue = list(runs)
 
-    def fake(image_bgr, primary_candidates):  # noqa: ANN001
-        pipeline.circles_refined, pipeline.circles_settled = 99, 99  # what a variant run leaves behind
+    def fake(image_bgr, primary_candidates, region=None):  # noqa: ANN001
+        pipeline.circles_refined, pipeline.circles_settled, pipeline.circles_regrown = 99, 99, 99  # what a variant run leaves behind
+        pipeline.circles_off_stack = 99
         return queue.pop(0), True
 
     monkeypatch.setattr(pipeline, "_augment_with_fallback", fake)
@@ -775,7 +1265,8 @@ def _halved(circles: list[_LogCandidate]) -> list[_LogCandidate]:
 def test_the_variant_runs_are_mapped_back_into_the_photo_before_they_vote(tmp_path: Path, monkeypatch) -> None:
     photo = _grid()
     pipeline = _vote_pipeline(tmp_path, monkeypatch, [_mirrored(photo, 400), _halved(photo)])
-    pipeline.circles_refined, pipeline.circles_settled = 7, 3
+    pipeline.circles_refined, pipeline.circles_settled, pipeline.circles_regrown = 7, 3, 1
+    pipeline.circles_off_stack = 2
 
     kept = pipeline._vote_over_variants(_grey(60, 300, 400), photo)
 
@@ -783,7 +1274,27 @@ def test_the_variant_runs_are_mapped_back_into_the_photo_before_they_vote(tmp_pa
     assert pipeline.consensus == {
         "applied": True, "run_counts": [12, 12, 12], "spread": 0, "kept": 12, "dropped": 0, "added": 0,
     }
-    assert (pipeline.circles_refined, pipeline.circles_settled) == (7, 3)  # the photo's own run is what is reported
+    assert (pipeline.circles_refined, pipeline.circles_settled, pipeline.circles_regrown) == (7, 3, 1)  # the photo's own run is what is reported
+    assert pipeline.circles_off_stack == 2
+
+
+def test_each_variant_run_searches_the_same_part_of_the_scene_as_the_photo(tmp_path: Path, monkeypatch) -> None:
+    """The mirrored copy gets the photo's box flipped and the half-size copy gets it halved, not a fixed box."""
+    photo = _grid()
+    pipeline = _vote_pipeline(tmp_path, monkeypatch, [_mirrored(photo, 400), _halved(photo)])
+    pipeline.config.rear_audit.bed_region = [0.1, 0.2, 0.6, 0.8]  # x 40-240, y 60-240 in a 400 x 300 photo
+    seen: list = []
+    fake = pipeline._augment_with_fallback
+
+    def recording(image_bgr, primary_candidates, region=None):  # noqa: ANN001
+        seen.append((image_bgr.shape[:2], region))
+        return fake(image_bgr, primary_candidates, region)
+
+    monkeypatch.setattr(pipeline, "_augment_with_fallback", recording)
+
+    pipeline._vote_over_variants(_grey(60, 300, 400), photo)
+
+    assert seen == [((300, 400), (160, 60, 360, 240)), ((150, 200), (20, 30, 120, 120))]
 
 
 def test_a_vote_that_would_drop_most_of_the_photos_circles_is_not_trusted(tmp_path: Path, monkeypatch) -> None:
@@ -1119,3 +1630,193 @@ def test_custom_video_model_does_not_switch_off_rear_shape_finding(
     pipeline = RearAuditPipeline(config=cfg, detector=detector, enable_hybrid_fallback=True)
 
     assert pipeline._should_run_fallback(0) is shape_finding
+
+
+# --- Circles that are not on the stack ---------------------------------------------------------------------
+
+
+def _stack_grid(columns: int = 5, rows: int = 4, d: float = 60.0, pitch: float = 66.0, method: str = "hough") -> list[_LogCandidate]:
+    """A packed block of circles: neighbours are 6 px apart."""
+    return [_candidate(200.0 + c * pitch, 200.0 + r * pitch, d, method) for r in range(rows) for c in range(columns)]
+
+
+def test_a_single_circle_far_from_the_stack_is_cut_off_and_one_beside_it_is_not() -> None:
+    grid = _stack_grid()
+    far = _candidate(900.0, 200.0, 60.0)
+    beside = _candidate(200.0 + 5 * 66.0, 200.0, 60.0)  # one more in the first row: touching its neighbour
+
+    assert _cut_off_circles(grid + [far]) == {len(grid)}
+    assert _cut_off_circles(grid + [beside]) == set()
+
+
+def test_a_small_group_cut_off_from_the_stack_goes_but_not_when_there_is_no_main_body() -> None:
+    grid = _stack_grid()
+    pair = [_candidate(900.0, 200.0, 60.0), _candidate(966.0, 200.0, 60.0)]
+    assert _cut_off_circles(grid + pair) == {len(grid), len(grid) + 1}
+
+    four = [_candidate(900.0 + 66.0 * i, 200.0, 60.0) for i in range(4)]
+    assert _cut_off_circles(grid + four) == set()  # 4 is more than a stray group
+
+    # circles scattered all over, with no body holding most of them (as on a side view): nothing is "the
+    # stack", so nothing is called cut off
+    body = _stack_grid(columns=7, rows=2)  # 14 circles
+    scattered = [_candidate(100.0 + 150.0 * (i % 5), 520.0 + 90.0 * (i // 5), 60.0) for i in range(10)]
+    assert len(body) < 0.6 * (len(body) + len(scattered))
+    assert _cut_off_circles(body + scattered) == set()
+
+
+def test_cut_off_judges_nothing_when_there_are_too_few_circles_to_know_the_stack() -> None:
+    few = _stack_grid(columns=3, rows=3)  # 9 circles
+    assert len(few) < _OFF_STACK_MIN_CIRCLES
+    assert _cut_off_circles(few + [_candidate(900.0, 200.0, 60.0)]) == set()
+
+
+def _painted(circles: list[_LogCandidate], colours: dict[int, tuple[int, int, int]], size=(700, 1000)) -> np.ndarray:
+    image = np.full((*size, 3), 40, dtype=np.uint8)
+    for index, cand in enumerate(circles):
+        cv2.circle(image, (int(cand.center_xy[0]), int(cand.center_xy[1])), int(cand.diameter_px / 2), colours.get(index, (70, 110, 170)), -1)
+    return image
+
+
+def test_the_inside_of_a_wood_coloured_circle_is_red_and_a_leafy_one_is_green() -> None:
+    wood, leaf = _candidate(100.0, 100.0, 80.0), _candidate(300.0, 100.0, 80.0)
+    image = _painted([wood, leaf], {1: (60, 140, 70)}, size=(300, 500))  # BGR: green leaves
+
+    redness_wood, redness_leaf = _interior_green(image, [wood, leaf])
+
+    assert redness_wood > 5.0 and redness_leaf < -5.0
+
+
+def test_off_stack_drops_a_green_circle_touching_the_stack_and_a_far_one_and_nothing_else() -> None:
+    grid = _stack_grid()
+    green_beside = _candidate(200.0 + 5 * 66.0, 200.0, 60.0)  # touches the stack, so only its colour gives it away
+    far = _candidate(900.0, 600.0, 60.0)
+    circles = grid + [green_beside, far]
+    image = _painted(circles, {len(grid): (60, 140, 70)})
+    pipeline = _rescue_pipeline()
+
+    kept = pipeline._drop_off_stack_circles(image, list(circles))
+
+    assert kept == grid  # the same circle objects, in the same order
+    assert all(a is b for a, b in zip(kept, grid))
+    assert pipeline.circles_off_stack == 2
+
+
+def test_off_stack_hands_the_list_back_untouched_when_every_circle_is_on_the_stack() -> None:
+    grid = _stack_grid()
+    image = _painted(grid, {})
+    pipeline = _rescue_pipeline()
+    circles = list(grid)
+
+    kept = pipeline._drop_off_stack_circles(image, circles)
+
+    assert kept is circles and pipeline.circles_off_stack == 0
+
+
+def test_off_stack_never_judges_model_masks_or_floor_poles() -> None:
+    grid = _stack_grid()
+    far_model = _candidate(900.0, 600.0, 60.0, method="primary")
+    green_pole = _candidate(900.0, 200.0, 60.0, method="floor_pole")
+    circles = grid + [far_model, green_pole]
+    image = _painted(circles, {len(grid) + 1: (60, 140, 70)})
+
+    kept = _rescue_pipeline()._drop_off_stack_circles(image, list(circles))
+
+    assert len(kept) == len(circles)
+
+
+def test_a_bed_region_drops_circles_centred_outside_it_and_is_where_the_finders_search() -> None:
+    grid = _stack_grid()  # x 200-500, y 200-400 in a 1000 x 700 photo
+    outside = [_candidate(700.0, 300.0, 60.0), _candidate(300.0, 600.0, 60.0)]
+    circles = grid + outside
+    image = _painted(circles, {})
+    pipeline = _rescue_pipeline()
+    pipeline.config.rear_audit.bed_region = [0.15, 0.2, 0.6, 0.65]  # x 150-600, y 140-455
+
+    kept = pipeline._drop_off_stack_circles(image, list(circles))
+
+    assert len(kept) == len(grid) and pipeline.circles_off_stack == 2
+    assert pipeline._estimate_truck_region((700, 1000), []) == (150, 140, 600, 455)
+    assert pipeline._estimate_truck_region((700, 1000), grid[:5]) == (150, 140, 600, 455)  # it beats the estimate
+
+
+def test_no_bed_region_is_the_default_and_a_bad_one_is_refused() -> None:
+    assert AppConfig().rear_audit.bed_region is None
+    for bad in ([0.5, 0.2, 0.4, 0.8], [0.0, 0.0, 1.0], [0.1, 0.1, 1.2, 0.9], [0.1, 0.5, 0.9, 0.5]):
+        with pytest.raises(ValueError):
+            AppConfig.model_validate({"rear_audit": {"bed_region": bad}})
+
+
+# --- A side view is not a count ---------------------------------------------------------------------------
+
+
+def _striped(height: int = 700, width: int = 1000) -> np.ndarray:
+    """Long horizontal bark lines: the sides of logs."""
+    image = np.full((height, width, 3), 40, dtype=np.uint8)
+    rng = np.random.default_rng(2)
+    for y in range(80, height - 80, 9):
+        cv2.line(image, (60, y), (width - 60, y + int(rng.integers(-1, 2))), (int(rng.integers(70, 130)),) * 3, 3)
+    return cv2.GaussianBlur(image, (0, 0), 1.2)
+
+
+def _ringed(circles: list[_LogCandidate], height: int = 700, width: int = 1000) -> np.ndarray:
+    image = np.full((height, width, 3), 40, dtype=np.uint8)
+    for c in circles:
+        centre, radius = (int(c.center_xy[0]), int(c.center_xy[1])), int(c.diameter_px / 2)
+        cv2.circle(image, centre, radius, (90, 120, 160), -1)
+        for ring in range(1, 4):
+            cv2.circle(image, centre, int(radius * ring / 4), (50, 70, 100), 2)
+        cv2.line(image, (centre[0] - radius // 2, centre[1] - radius // 3), (centre[0] + radius // 3, centre[1] + radius // 2), (50, 70, 100), 2)
+    return cv2.GaussianBlur(image, (0, 0), 1.2)
+
+
+def _audit_marks(tmp_path: Path, image: np.ndarray, circles: list[_LogCandidate], name: str, filtered: int = 0, **kwargs):
+    """Audit ``image`` with the finders' result fixed to ``circles``."""
+    h, w = image.shape[:2]
+    path = tmp_path / f"{name}.png"
+    assert cv2.imwrite(str(path), image)
+    pipeline = RearAuditPipeline(
+        config=AppConfig(),
+        detector=_MockRearDetector(DetectionOutput.empty(h, w)),  # type: ignore[arg-type]
+        enable_hybrid_fallback=True,
+    )
+    pipeline._detect_ordered_candidates = lambda _image: (list(circles), filtered, filtered, True)  # type: ignore[method-assign]
+    return pipeline.audit_image(path, output_dir=tmp_path / "out", session_id=name, **kwargs)
+
+
+def test_circles_on_the_side_of_a_load_are_rejected_with_a_reason(tmp_path: Path) -> None:
+    grid = _stack_grid()
+    report = _audit_marks(tmp_path, _striped(), grid, "side")
+
+    codes = [c["code"] for c in report.metadata["photo_checks"]]
+    assert report.metadata["stack_rejected"] is True and report.total_count == 0
+    assert "wrong_view" in codes  # the reason is kept, as "too dark" is
+    assert report.metadata["view_alignment"] >= 0.4
+    wrong = next(c for c in report.metadata["photo_checks"] if c["code"] == "wrong_view")
+    assert wrong["severity"] == "retake"
+
+
+def test_a_side_view_counted_anyway_keeps_its_marks_and_still_says_retake(tmp_path: Path) -> None:
+    grid = _stack_grid()
+    report = _audit_marks(tmp_path, _striped(), grid, "side_forced", allow_non_stack=True)
+
+    assert report.metadata["stack_rejected"] is False and report.total_count == len(grid)
+    assert any(c["code"] == "wrong_view" for c in report.metadata["photo_checks"])
+
+
+def test_circles_on_log_ends_seen_from_behind_are_not_a_side_view(tmp_path: Path) -> None:
+    grid = _stack_grid()
+    report = _audit_marks(tmp_path, _ringed(grid), grid, "rear")
+
+    assert report.metadata["stack_rejected"] is False and report.total_count == len(grid)
+    assert report.metadata["view_alignment"] < 0.4
+    assert all(c["code"] != "wrong_view" for c in report.metadata["photo_checks"])
+
+
+def test_the_view_is_not_judged_on_marks_the_model_made(tmp_path: Path) -> None:
+    """Model detections are end faces by definition; only shape-found marks are checked for their view."""
+    grid = _stack_grid()
+    report = _audit_marks(tmp_path, _striped(), grid, "model_marks", filtered=len(grid))
+
+    assert report.metadata["view_alignment"] is None
+    assert report.metadata["stack_rejected"] is False

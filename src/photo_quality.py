@@ -43,6 +43,15 @@ SCENE_ROI = (0.18, 0.20, 0.90, 0.84)
 # The sample photos read 69-107 and their copies at 40% light 27-42 (still counted once the
 # exposure is lifted), at 30% 20-32 and at 25% 17-26.
 MIN_SCENE_BRIGHTNESS = 30.0
+# A side view of a load shows the logs' long sides: bark and grain lines that nearly all run the same
+# way. A view from behind shows round end faces, whose rings and cracks run every way. Inside the
+# circles the edge directions are measured with the structure tensor (see ``edge_alignment``):
+# 0 = no preferred direction, 1 = every edge parallel. The three sample photos and their mirrored,
+# blurred, shrunk and darkened copies read 0.02-0.09, a hazy handheld rear photo 0.19 (with five circles
+# on the yard behind the truck), and a side view of a truck with its crops and mirror image 0.56-0.65.
+# One side view is all the data there is for the far end, so check the limit on pilot photos.
+MAX_EDGE_ALIGNMENT = 0.40
+MIN_CIRCLES_FOR_VIEW = 5  # fewer circles say too little about which way the logs face
 
 
 class PhotoCheck(BaseModel):
@@ -83,6 +92,36 @@ def scene_brightness(image_bgr: np.ndarray) -> float:
     if patch.size == 0:
         return 0.0
     return float(np.median(cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)))
+
+
+def edge_alignment(image_bgr: np.ndarray, circles: Sequence[Circle]) -> Optional[float]:
+    """How parallel the edges are inside the circles: 0 (every direction alike) to 1 (all parallel).
+
+    The structure tensor of the image gradient, summed over the inner 90% of every circle:
+    ``sqrt((Jxx - Jyy)^2 + 4 Jxy^2) / (Jxx + Jyy)``. The photo is shrunk to 1200 px first so the
+    answer does not depend on its resolution. ``None`` when there are too few circles to judge.
+    """
+    if len(circles) < MIN_CIRCLES_FOR_VIEW:
+        return None
+    height, width = image_bgr.shape[:2]
+    scale = min(1.0, 1200.0 / max(height, width))
+    gray = cv2.cvtColor(
+        cv2.resize(image_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        if scale < 1.0
+        else image_bgr,
+        cv2.COLOR_BGR2GRAY,
+    )
+    inside = np.zeros(gray.shape, dtype=np.uint8)
+    for x, y, diameter in circles:
+        cv2.circle(inside, (int(round(x * scale)), int(round(y * scale))), max(2, int(round(0.45 * diameter * scale))), 255, -1)
+    smooth = cv2.GaussianBlur(gray, (0, 0), 1.5).astype(np.float32)
+    gx = cv2.Sobel(smooth, cv2.CV_32F, 1, 0)[inside > 0]
+    gy = cv2.Sobel(smooth, cv2.CV_32F, 0, 1)[inside > 0]
+    jxx, jyy, jxy = float((gx * gx).sum()), float((gy * gy).sum()), float((gx * gy).sum())
+    energy = jxx + jyy
+    if energy <= 0.0:
+        return None
+    return float(np.sqrt((jxx - jyy) ** 2 + 4.0 * jxy**2) / energy)
 
 
 def _stack_box(circles: np.ndarray) -> tuple[float, float, float, float]:
@@ -126,6 +165,7 @@ def check_photo(
     board: Optional[BoardScale] = None,
     board_expected: bool = False,
     has_other_scale: bool = False,
+    view_alignment: Optional[float] = None,
 ) -> list[PhotoCheck]:
     """The checks for one photo, ``retake`` ones first.
 
@@ -135,9 +175,20 @@ def check_photo(
         board: The reference board found in the photo, if any.
         board_expected: The system is set up for a reference board, so a photo without one is poor.
         has_other_scale: A fixed-camera scale is set, so a missing board is only worth a note.
+        view_alignment: ``edge_alignment`` of the photo's circles when it has been measured; at or
+            over ``MAX_EDGE_ALIGNMENT`` the photo is a side view and needs retaking.
     """
     height, width = image_bgr.shape[:2]
     checks: list[PhotoCheck] = []
+
+    if view_alignment is not None and view_alignment >= MAX_EDGE_ALIGNMENT:
+        checks.append(
+            PhotoCheck(
+                code="wrong_view", severity="retake", value=round(view_alignment, 3),
+                message="This looks like a side view of the load: the logs show their long sides, not their ends. "
+                "Photograph the truck from directly behind, so the round log ends face the camera.",
+            )
+        )
 
     if min(height, width) < MIN_SIDE_PX:
         checks.append(
@@ -250,6 +301,7 @@ def verdict(checks: Sequence[PhotoCheck]) -> Literal["retake", "ok"]:
 __all__ = [
     "PhotoCheck",
     "check_photo",
+    "edge_alignment",
     "scene_brightness",
     "scene_roi",
     "sharpness",

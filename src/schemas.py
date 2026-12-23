@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 SizeFlag = Literal["NORMAL", "SHORT", "THIN", "SHORT_AND_THIN"]
 
@@ -182,6 +182,28 @@ class RearAuditConfig(BaseModel):
     consensus_vote: bool = True
     # The photo gets a note ("count unstable") when the three runs differ by more than this many logs.
     consensus_max_spread: int = Field(default=3, ge=0)
+    # A circle under the THIN limit may sit on a ring inside the log, off to one side of the log's own
+    # rim. With this on, such a circle is replaced by the bigger, clearer outline it encloses within.
+    # It only moves and resizes circles; the count never changes.
+    regrow_thin_circles: bool = True
+    # A second opinion from SAM, once the count is settled: it is asked for the mask at each circle's
+    # centre and at the spots a log could be missing. A circle that sits well off its log's mask is
+    # moved onto it, and a clean round log-sized mask that touches the stack and overlaps no circle is
+    # added. Needs the zero-shot model mode (it loads SAM); costs roughly 10-15 s of CPU per photo.
+    sam_check: bool = True
+    # Where the truck bed is in the photo, as shares of its width and height (left, top, right, bottom),
+    # for a camera that does not move. The circle finders search only there and a circle centred outside
+    # it is dropped. None: the stack is found without it, which cannot tell a yard log behind the truck from a log in it.
+    bed_region: Optional[list[float]] = Field(default=None, min_length=4, max_length=4)
+
+    @field_validator("bed_region")
+    @classmethod
+    def _bed_region_is_a_box(cls, value: Optional[list[float]]) -> Optional[list[float]]:
+        if value is not None:
+            left, top, right, bottom = value
+            if not (0.0 <= left < right <= 1.0 and 0.0 <= top < bottom <= 1.0):
+                raise ValueError("bed_region must be [left, top, right, bottom] as shares of the photo, with left < right and top < bottom")
+        return value
 
 
 class LoadsConfig(BaseModel):

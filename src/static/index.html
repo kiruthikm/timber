@@ -238,7 +238,7 @@ const picture = (src, alt) => el("a", {href: src, target: "_blank"}, el("img", {
 // What to fix in a photo (blur, darkness, cut-off stack, no board), from the server's photo checks.
 const CHECK_LABELS = {blurry: "blurry", too_dark: "too dark", stack_cut_off: "stack cut off", board_missing: "no board",
   board_tilted: "board tilted", glare: "glare", low_resolution: "low resolution", logs_small: "logs small",
-  count_unstable: "count unstable"};
+  count_unstable: "count unstable", wrong_view: "side view"};
 const needsRetake = (checks) => (checks || []).some((check) => check.severity === "retake");
 function photoChecksNode(checks) {
   const retake = (checks || []).filter((check) => check.severity === "retake");
@@ -356,9 +356,11 @@ function showNoStack(data) {
     catch (error) { showError($("rear-form"), error.message); }
   });
   const found = data.yard_tags;
+  const sideView = (data.metadata.photo_checks || []).find((check) => check.code === "wrong_view");
   $("rear-result").replaceChildren(
-    warn("No truck log stack found in this photo, so there is no rear count. To count a load, upload a "
-      + "photo of the truck from behind, with the cut ends facing the camera."),
+    warn(sideView ? `${sideView.message} There is no rear count for this photo.`
+      : "No truck log stack found in this photo, so there is no rear count. To count a load, upload a "
+        + "photo of the truck from behind, with the cut ends facing the camera."),
     el("p", {}, again),
     ...(found ? [el("p", {}, "This photo has yard tags. Only tagged logs are counted here, and each number "
       + "needs checking against its picture."), ...tagNodes(found)]

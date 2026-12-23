@@ -22,6 +22,8 @@ except ImportError:  # pragma: no cover - supports running with src/ on sys.path
 
 logger = logging.getLogger(__name__)
 
+_SAM_POINTS_PER_CALL = 32  # SAM prompts per call; bounds the memory of the masks (see masks_at_points)
+
 VALID_ROLES = ("timber", "grapple", "rear_log_end")
 
 _ROLE_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -425,6 +427,54 @@ class TimberDetector:
         if self.is_fp16:
             kwargs["half"] = True
         return self.detector_model.predict(**kwargs)
+
+    def masks_at_points(
+        self,
+        image_bgr: np.ndarray,
+        points_xy: list[tuple[float, float]],
+        long_side: int = 1024,
+    ) -> Optional[tuple[np.ndarray, float]]:
+        """One SAM mask for each point, on the photo shrunk so its long side is ``long_side``.
+
+        Returns ``(masks, scale)``: ``masks`` is (N, h, w) uint8 on the shrunk photo and ``scale`` is
+        shrunk size / original size, so a point in the photo is at ``scale`` times its coordinates in
+        the masks. None when SAM is not loaded (or is the FastSAM fallback, which takes no point
+        prompts) or the prediction fails: a caller that only wants a second opinion can go on without it.
+        """
+        if self.sam_model is None or self.sam_is_fastsam or not points_xy:
+            return None
+        height, width = image_bgr.shape[:2]
+        scale = min(1.0, long_side / float(max(height, width)))
+        small = (
+            image_bgr
+            if scale >= 1.0
+            else cv2.resize(image_bgr, (round(width * scale), round(height * scale)), interpolation=cv2.INTER_AREA)
+        )
+        prompts = [[float(x) * scale, float(y) * scale] for x, y in points_xy]
+        # SAM makes a float mask for each prompt at the photo's size (4 MB each on a 1024 px photo, several
+        # copies at once: 167 prompts asked for 700 MB in one allocation and failed beside the other models
+        # on an 8 GB machine), so the prompts go in small batches. The photo is encoded again for each
+        # batch, which costs about a second.
+        batches: list[np.ndarray] = []
+        try:
+            with self._infer_lock:
+                for start in range(0, len(prompts), _SAM_POINTS_PER_CALL):
+                    chunk = prompts[start : start + _SAM_POINTS_PER_CALL]
+                    # conf=0: SAM drops the masks it is unsure of (score under 0.25), which leaves fewer
+                    # masks than prompts and no way to tell which prompt each one answers.
+                    results = self.sam_model.predict(
+                        small, points=chunk, labels=[1] * len(chunk), conf=0.0, verbose=False
+                    )
+                    if not results or results[0].masks is None or results[0].masks.data is None:
+                        return None
+                    part = results[0].masks.data.detach().cpu().numpy().astype(np.uint8)
+                    if part.ndim != 3 or part.shape[0] != len(chunk):
+                        return None
+                    batches.append(part)
+        except Exception as exc:  # a second opinion must never fail the audit
+            logger.warning("SAM point prompts failed: %s", exc)
+            return None
+        return np.concatenate(batches, axis=0), scale
 
     def _refine_boxes_with_sam(
         self,
