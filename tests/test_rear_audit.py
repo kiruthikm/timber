@@ -23,7 +23,9 @@ from src.rear_audit import (
     _OFF_STACK_MIN_CIRCLES,
     _Outline,
     _RESCUE_STARTS,
+    _crescent_ratio,
     _mask_disc,
+    _share_inside,
     _edge_seeds,
     _outline_is_an_edge_log,
     _lift_exposure,
@@ -462,6 +464,84 @@ def test_sam_check_moves_a_circle_only_when_the_image_backs_the_new_place(
     result = pipeline._sam_check_circles(image, list(drawn))
     assert (result != drawn) is moves
     assert pipeline.circles_sam_moved == (1 if moves else 0)
+
+
+def _spilling_circle(existing: list[_LogCandidate], diameter: float = 170.0, at: float = 175.0) -> list[_LogCandidate]:
+    """The first log drawn too big and off to one side, so that it spills into the dark gap beside the log."""
+    return [replace(existing[0], center_xy=(at, at), diameter_px=diameter)] + existing[1:]
+
+
+def test_sam_check_shrinks_a_circle_that_spills_into_the_gap_beside_its_log() -> None:
+    image, existing = _grid_scene(missing_log=False)
+    drawn = _spilling_circle(existing)
+    pipeline, _ = _sam_pipeline([_disc_mask((700, 700), 0.5, 160, 160, 140)])  # the log's own outline
+    result = pipeline._sam_check_circles(image, list(drawn))
+
+    assert len(result) == len(drawn)
+    assert {id(c) for c in result[1:]} <= {id(c) for c in drawn}  # the other logs are untouched
+    shrunk = next(c for c in result if abs(c.center_xy[0] - 160) < 12 and abs(c.center_xy[1] - 160) < 12)
+    assert shrunk.diameter_px == pytest.approx(140.0, rel=0.12)
+    assert (pipeline.circles_sam_shrunk, pipeline.circles_sam_moved, pipeline.circles_sam_added) == (1, 0, 0)
+
+
+def test_sam_check_keeps_a_big_circle_when_the_mask_is_only_the_logs_heart(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Same masks, but the whole circle is wood: the circle is right and the mask found only the middle."""
+    image, existing = _grid_scene(missing_log=False)
+    cv2.circle(image, (175, 175), 85, (120, 135, 150), -1, cv2.LINE_AA)  # a big log face under the circle
+    drawn = _spilling_circle(existing)
+    pipeline, _ = _sam_pipeline([_disc_mask((700, 700), 0.5, 160, 160, 140)])
+    assert pipeline._sam_check_circles(image, list(drawn)) == drawn
+    assert pipeline.circles_sam_shrunk == 0
+
+
+def test_the_crescent_of_a_spilling_circle_is_darker_than_the_log_face() -> None:
+    image, _ = _grid_scene(missing_log=False)
+    grey = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    spill = _crescent_ratio(grey, (175.0, 175.0), 170.0, (160.0, 160.0), 140.0)
+    assert spill is not None and spill < 0.4  # dark gap around a lit log
+    cv2.circle(grey, (175, 175), 85, 150, -1)
+    wood = _crescent_ratio(grey, (175.0, 175.0), 170.0, (160.0, 160.0), 140.0)
+    assert wood is not None and wood == pytest.approx(1.0, abs=0.02)
+    assert _crescent_ratio(grey, (175.0, 175.0), 170.0, (175.0, 175.0), 170.0) is None  # no crescent to measure
+
+
+def test_share_inside_is_the_part_of_the_inner_disc_within_the_outer_one() -> None:
+    assert _share_inside((0, 0), 100, (0, 0), 200) == pytest.approx(1.0)
+    assert _share_inside((300, 0), 100, (0, 0), 200) == pytest.approx(0.0)
+    assert _share_inside((100, 0), 100, (0, 0), 200) == pytest.approx(0.5, abs=0.08)  # half out
+    assert 0.8 < _share_inside((33, 0), 150, (0, 0), 170) < 0.85
+
+
+@pytest.mark.parametrize(
+    ("what", "mask_diameter", "mask_centre", "crescent_limit"),
+    [
+        ("mask not much smaller than the circle", 160.0, (167.0, 167.0), 9.0),
+        ("mask over 0.2 diameters off the circle", 100.0, (149.5, 149.5), 9.0),
+        ("mask mostly outside the circle", 150.0, (208.0, 175.0), 9.0),
+        ("mask too small to be a log of this load", 80.0, (170.0, 170.0), 9.0),
+    ],
+)
+def test_sam_check_does_not_shrink_when_the_mask_is_not_a_smaller_log_inside_the_circle(
+    what: str, mask_diameter: float, mask_centre: tuple[float, float], crescent_limit: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("src.rear_audit._SAM_SHRINK_MAX_CRESCENT", crescent_limit)  # so that only the geometry decides
+    image, existing = _grid_scene(missing_log=False)
+    drawn = _spilling_circle(existing)
+    mask = _disc_mask((700, 700), 0.5, mask_centre[0], mask_centre[1], mask_diameter)
+    pipeline, _ = _sam_pipeline([mask])
+    assert pipeline._sam_check_circles(image, list(drawn)) == drawn, what
+    assert pipeline.circles_sam_shrunk == 0
+
+
+def test_sam_check_does_not_shrink_onto_a_mask_that_is_not_round_enough() -> None:
+    image, existing = _grid_scene(missing_log=False)
+    drawn = _spilling_circle(existing)
+    flat = _disc_mask((700, 700), 0.5, 160, 160, 140)
+    flat[:70, :] = 0  # the top cut off by something in front
+    disc = _mask_disc(flat, 87, 87)
+    assert disc is not None and disc.roundness < 0.80
+    pipeline, _ = _sam_pipeline([flat])
+    assert pipeline._sam_check_circles(image, list(drawn)) == drawn
 
 
 def test_sam_check_does_not_move_a_circle_onto_a_mask_that_is_not_a_log_of_this_load() -> None:

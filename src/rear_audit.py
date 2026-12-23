@@ -248,6 +248,22 @@ _SAM_MOVE_SHIFT = 0.20  # of the circle's diameter
 # do not. One real case, so recheck on pilot photos.
 _SAM_MOVE_MIN_COVER = 0.75
 _SAM_MOVE_COVER_GAIN = 0.15
+#  * A circle that spills into the dark gap beside its log is shrunk onto the mask. What marks a spill is
+#    that the part of the circle outside the mask is clearly darker than the log face (the dark gap, or the
+#    truck wall); where the circle is right and SAM has only found the log's heart, that part is wood and
+#    about as bright as the face. Measured as the mean grey of the crescent over the mean grey of the
+#    face: 0.67-0.73 on the five spills known (the sample photos have two such logs, 240/239/228 px in the
+#    three photos and 267 px in one; the hazy photo one, 104 px on an 87 px log), against a median of 0.96
+#    and 4.4% under 0.80 for 1584 artificial heart-only masks laid on correct circles. The mask must also
+#    be round enough (rim cover does not help: 0.49-0.79 after shrinking, 0.57-0.72 before, a dark log has a
+#    weak rim), at least _SAM_SHRINK_MAX_RATIO of the circle's size, and lie inside the circle. By eye the
+#    mask is right in all five, and nothing else on the four photos qualified (about 150 circles). Five
+#    cases are all there is, so recheck on pilot photos.
+_SAM_SHRINK_MIN_ROUNDNESS = 0.80  # looser than for a move: a dark log's mask is a little ragged
+_SAM_SHRINK_MAX_RATIO = 0.90  # mask diameter over circle diameter
+_SAM_SHRINK_MAX_OFFSET = 0.20  # centre offset, in circle diameters
+_SAM_SHRINK_MIN_INSIDE = 0.85  # share of the mask's disc that lies inside the circle
+_SAM_SHRINK_MAX_CRESCENT = 0.76  # grey of the crescent over grey of the face
 _SAM_MAX_TOUCH_GAP = 0.25  # of the median diameter, from an added log's edge to an accepted log's
 _SAM_MAX_ADDED_SHARE = 0.15  # never add more than this share of the circles already accepted
 _SAM_MAX_PROMPTS = 300  # bounds the time and memory of one SAM call (about 0.8 MB of masks each)
@@ -288,6 +304,40 @@ def _mask_disc(mask: np.ndarray, x: float, y: float) -> Optional[_MaskDisc]:
     window = piece[y0:y1, x0:x1]
     union = float((window | disc).sum())
     return _MaskDisc((cx, cy), diameter, float((window & disc).sum()) / union if union else 0.0)
+
+
+def _crescent_ratio(
+    gray: np.ndarray,
+    circle_xy: tuple[float, float],
+    circle_diameter: float,
+    disc_xy: tuple[float, float],
+    disc_diameter: float,
+) -> Optional[float]:
+    """Mean grey of the part of a circle outside a smaller disc, over that of the part inside both; None if too small."""
+    height, width = gray.shape[:2]
+    half = 0.5 * circle_diameter
+    x0, x1 = int(max(0, circle_xy[0] - half - 2)), int(min(width, circle_xy[0] + half + 3))
+    y0, y1 = int(max(0, circle_xy[1] - half - 2)), int(min(height, circle_xy[1] + half + 3))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    gy, gx = np.ogrid[y0:y1, x0:x1]
+    in_circle = (gx - circle_xy[0]) ** 2 + (gy - circle_xy[1]) ** 2 <= half**2
+    in_disc = (gx - disc_xy[0]) ** 2 + (gy - disc_xy[1]) ** 2 <= (0.5 * disc_diameter) ** 2
+    crescent, face = in_circle & ~in_disc, in_circle & in_disc
+    if crescent.sum() < 30 or face.sum() < 30:
+        return None
+    window = gray[y0:y1, x0:x1].astype(np.float32)
+    return float(window[crescent].mean() / max(1.0, float(window[face].mean())))
+
+
+def _share_inside(inner_xy: tuple[float, float], inner_diameter: float, outer_xy: tuple[float, float], outer_diameter: float) -> float:
+    """Share (0-1) of the inner disc's area that lies inside the outer disc."""
+    r_in, r_out = 0.5 * inner_diameter, 0.5 * outer_diameter
+    if r_in <= 0.0:
+        return 0.0
+    iou = _circle_iou(inner_xy, r_in, outer_xy, r_out)
+    area_in, area_out = math.pi * r_in * r_in, math.pi * r_out * r_out
+    return iou * (area_in + area_out) / (1.0 + iou) / area_in
 
 
 # --- Refinement pass: the size of each circle the finders accept ------------------------------
@@ -896,6 +946,7 @@ class RearAuditPipeline:
         self.circles_off_stack = 0  # circles dropped for not being on the stack on the last image
         self.circles_sam_moved = 0  # circles the SAM check moved onto their log's mask on the last image
         self.circles_sam_added = 0  # logs the SAM check added on the last image
+        self.circles_sam_shrunk = 0  # circles the SAM check shrank onto their log on the last image
         self.sam_check_ran = False  # whether SAM was asked on the last image
         self.exposure_gain = 1.0  # gain applied to a dim last image before the finders (1.0 = none)
         # What the vote over variants did on the last image; None when it did not run.
@@ -1705,15 +1756,17 @@ class RearAuditPipeline:
             return candidates
         masks, scale = answer
         self.sam_check_ran = True
-        discs: list[Optional[_MaskDisc]] = []
+        discs: list[Optional[_MaskDisc]] = []  # clean masks only
+        loose: list[Optional[_MaskDisc]] = []  # every mask that is round enough to be read at all
         for (x, y), mask in zip(points, masks):
             found = _mask_disc(mask, x * scale, y * scale)
-            clean = found is not None and found.roundness >= _SAM_MIN_ROUNDNESS
-            discs.append(
-                _MaskDisc((found.center_xy[0] / scale, found.center_xy[1] / scale), found.diameter_px / scale, found.roundness)
-                if clean and found is not None
-                else None
-            )
+            if found is None:
+                discs.append(None)
+                loose.append(None)
+                continue
+            disc = _MaskDisc((found.center_xy[0] / scale, found.center_xy[1] / scale), found.diameter_px / scale, found.roundness)
+            loose.append(disc if disc.roundness >= _SAM_SHRINK_MIN_ROUNDNESS else None)
+            discs.append(disc if disc.roundness >= _SAM_MIN_ROUNDNESS else None)
 
         prepared = _prepare_snap_image(image_bgr, stack, 0.5 * med_d)
         image_area_px = float(height * width)
@@ -1736,8 +1789,32 @@ class RearAuditPipeline:
             return disc.center_xy, disc.diameter_px
 
         current = list(candidates)
+        grey = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
         low_move, high_move = _SAM_MOVE_SIZE_BAND
         for index, circle in enumerate(asked):
+            spill = loose[index]
+            if spill is not None and low_move * med_d <= spill.diameter_px:
+                offset = math.hypot(spill.center_xy[0] - circle.center_xy[0], spill.center_xy[1] - circle.center_xy[1])
+                crescent = None
+                if (
+                    spill.diameter_px <= _SAM_SHRINK_MAX_RATIO * circle.diameter_px
+                    and offset <= _SAM_SHRINK_MAX_OFFSET * circle.diameter_px
+                    and _share_inside(spill.center_xy, spill.diameter_px, circle.center_xy, circle.diameter_px)
+                    >= _SAM_SHRINK_MIN_INSIDE
+                ):
+                    crescent = _crescent_ratio(
+                        grey, circle.center_xy, circle.diameter_px, spill.center_xy, spill.diameter_px
+                    )
+                if crescent is not None and crescent <= _SAM_SHRINK_MAX_CRESCENT:
+                    shrunk = replace(
+                        circle,
+                        center_xy=spill.center_xy,
+                        diameter_px=spill.diameter_px,
+                        area_px=math.pi * (0.5 * spill.diameter_px) ** 2,
+                    )
+                    current[current.index(circle)] = shrunk
+                    self.circles_sam_shrunk += 1
+                    continue
             disc = discs[index]
             if disc is None or not (low_move * med_d <= disc.diameter_px <= high_move * med_d):
                 continue
@@ -2247,6 +2324,7 @@ class RearAuditPipeline:
         self.circles_off_stack = 0
         self.circles_sam_moved = 0
         self.circles_sam_added = 0
+        self.circles_sam_shrunk = 0
         self.sam_check_ran = False
         self.consensus = None
         # The model sees the photo as taken; only the shape finders get the brightened copy.
@@ -2668,6 +2746,7 @@ class RearAuditPipeline:
                 "sam_check": self.sam_check_ran,
                 "circles_sam_moved": self.circles_sam_moved,
                 "circles_sam_added": self.circles_sam_added,
+                "circles_sam_shrunk": self.circles_sam_shrunk,
                 "looks_like_stack": looks_like_stack,
                 "view_alignment": None if view_alignment is None else round(view_alignment, 3),
                 "stack_rejected": stack_rejected,
