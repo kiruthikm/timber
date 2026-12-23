@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -14,7 +16,7 @@ from typing import Any, Literal, Optional
 from uuid import uuid4
 
 import cv2
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -42,6 +44,7 @@ from src.loads import (
 from src.photo_quality import PhotoCheck
 from src.rear_audit import RearAuditPipeline, load_image_bgr
 from src.schemas import AppConfig, RearAuditReport, TruckSessionReport, load_settings
+from src.tally_compare import MAX_FILE_BYTES as TALLY_MAX_BYTES, TallyError, compare_to_tally, parse_tally
 from src.tag_reader import TagReaderPipeline, TagReadReport
 from src.video_pipeline import VideoLoadingPipeline, redact_url
 
@@ -121,6 +124,28 @@ class RearExportRequest(BaseModel):
     vehicle: str = Field(default="", max_length=40)
     party: str = Field(default="", max_length=40)
     date: str = Field(default="", max_length=20)
+
+
+MAX_COMPARE_LOGS = 2000
+
+
+def _photo_sizes(raw: str) -> list[float]:
+    """The photo's log diameters in pixels, from the JSON list the page sends."""
+    try:
+        sizes = json.loads(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="diameters_px must be a JSON list of numbers.") from exc
+    if (
+        not isinstance(sizes, list)
+        or not sizes
+        or len(sizes) > MAX_COMPARE_LOGS
+        or not all(isinstance(s, (int, float)) and not isinstance(s, bool) and math.isfinite(s) and s > 0 for s in sizes)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"diameters_px must be a list of 1 to {MAX_COMPARE_LOGS} positive numbers (one per log in the photo).",
+        )
+    return [float(s) for s in sizes]
 
 
 def _require_stream_url(raw_url: str) -> str:
@@ -668,6 +693,39 @@ def create_app(
                 "X-Total-Cft": f"{sheet.total_cft:.2f}",
             },
         )
+
+    @fastapi_app.post("/compare/tally")
+    async def compare_tally(
+        file: UploadFile = File(...),
+        diameters_px: str = Form(...),
+        cm_per_px: Optional[float] = Form(default=None, gt=0.0),
+        log_length_m: Optional[float] = Form(default=None, gt=0.0, le=30.0),
+        photo_count: Optional[int] = Form(default=None, ge=1, le=MAX_COMPARE_LOGS),
+    ) -> dict[str, Any]:
+        """Compare the photo's logs with the team's tally sheet (.xlsx or .csv) for the same truck.
+
+        ``diameters_px`` is the JSON list of the stack logs' diameters in photo pixels; ``cm_per_px`` is the
+        scale, when there is one; ``photo_count`` is the number of stack logs when some have no size. The
+        sheet's logs are compared as a population, not one by one.
+        """
+        cfg = get_config(fastapi_app)
+        sizes = _photo_sizes(diameters_px)
+        content = await file.read(TALLY_MAX_BYTES + 1)
+        try:
+            sheet = await run_in_threadpool(parse_tally, content, file.filename or "")
+            comparison = compare_to_tally(
+                sizes,
+                sheet,
+                cm_per_px=cm_per_px,
+                length_m=log_length_m,
+                factor=cfg.rear_audit.volume_correction_factor,
+                thin_ratio=cfg.rear_audit.thin_diameter_ratio,
+                photo_count=photo_count,
+            )
+        except (TallyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"sheet": {"filename": _sanitize_filename(file.filename, "tally.xlsx"), **sheet.summary()},
+                "comparison": comparison.to_dict()}
 
     @fastapi_app.post("/loads")
     def create_load(request: LoadCreateRequest) -> dict[str, Any]:

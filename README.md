@@ -39,6 +39,7 @@ timber/
 │   └── workflows/
 │       └── ci.yml                 # GitHub Actions pytest CI (Python 3.11 + CPU PyTorch)
 ├── config/
+│   ├── held_out.json              # Rear photos with a real tally sheet (and the truck body width) to check the audit against, plus the baseline to hold
 │   └── settings.yaml              # Hardware, model prompts, ROI profiles, geometry, and paths
 ├── data/
 │   ├── raw/                       # Raw loading videos (.mp4) and yard/rear images (.jpg) [gitignored]
@@ -59,6 +60,7 @@ timber/
 │   ├── score_video_counts.py      # Score the bay camera's lift and log counts against a hand-counted truth sheet
 │   ├── calibrate_volume.py        # Fit cft to tape-measured loads; print the correction factor and error range
 │   ├── eval_rear_corrections.py   # Score the rear audit against the hand-checked corrections
+│   ├── eval_held_out.py           # Score the rear audit against real tally sheets (check, never tune), held to a recorded baseline
 │   ├── make_reference_board.py    # Print ArUco reference markers of an exact size
 │   ├── pilot_intake.py            # Send one pilot truck's videos, photos and hand counts into the system; print the pilot checks
 │   ├── study_report.py            # Score camera counts, photo counts and cft against a hand-tallied, tape-measured study
@@ -77,6 +79,7 @@ timber/
 │   ├── schemas.py                 # Pydantic v2 configs & report models + load_settings
 │   ├── size_consensus.py          # Checks each log's size against the same log in the other photos: corrects clear misreads, flags disagreements, applies a person's choice
 │   ├── tag_reader.py              # TagReaderPipeline (yellow circular tags + painted-ID crops)
+│   ├── tally_compare.py           # Reads the team's tally sheet (.xlsx/.csv) and compares a photo's logs with it: count, size spread, median, cft
 │   ├── video_pipeline.py          # VideoLoadingPipeline (state machine, pan guard, delta/grapple drop)
 │   ├── reference_board.py         # Scale from printed ArUco markers placed against the log ends
 │   └── volume.py                  # Quarter-girth cft, correction factor and error range
@@ -92,6 +95,7 @@ timber/
 │   ├── test_detector.py
 │   ├── test_docker_consistency.py
 │   ├── test_eval.py
+│   ├── test_eval_held_out.py
 │   ├── test_eval_rear_corrections.py
 │   ├── test_export_xlsx.py
 │   ├── test_geometry.py
@@ -110,6 +114,8 @@ timber/
 │   ├── test_split_video_dataset.py
 │   ├── test_study_report.py
 │   ├── test_tag_reader.py
+│   ├── test_tally_api.py
+│   ├── test_tally_compare.py
 │   ├── test_video_pipeline.py
 │   └── test_volume.py
 ├── .dockerignore
@@ -182,6 +188,7 @@ Open `http://127.0.0.1:8000/` to upload a rear stack photo, a yard tag photo, or
   Every log is worked out from its own diameter, and the vehicle total is the sum. The page lists the logs in a table laid out like the Excel tally sheet (below), and shows each log's diameter (cm) and cft on hover; the annotated image labels each log `#12 25.0cm / 5.17cft`. The page recomputes everything as logs are added or removed, and **Save checked count** stores the total plus each log's `diameter_cm` and `volume_cft` in the record. Logs with an outline use their own diameter; logs with none (floor logs, only when they are being counted) are counted at the stack median and reported separately as estimated. Volume grows with the square of the diameter, so a 5% diameter error is about a 10% volume error, and each missed log removes its whole volume. The photo shows one end of each log only, so taper is not measured.
 - **Calibrating the volume against tape-measured loads**: the quarter-girth figure from a photo differs from a tape tally by taper, bark and oval ends. Measure a number of loads by hand (10 or more is a usable minimum), list them in a CSV (`python scripts/calibrate_volume.py --template`), and run `python scripts/calibrate_volume.py tallies.csv`. Each row names a photo (the audit is run on it) or a saved count from the page (its checked logs are used, which is closer to what will be invoiced) and the tape-measured cft. The script prints each load's error, the best single factor, and how far off the corrected volumes are when each load is left out of the fit, then prints two lines for `config/settings.yaml`: `volume_correction_factor` (applied to every log's volume and the total) and `volume_error_pct` (the page then shows the total as a range, for example "likely between 1180.0 and 1320.0 cft (±6%)"). Until these are set the page says there is no error range yet. A factor fitted on a few loads is only a rough guide, and the range is only as good as the loads it was measured on.
 - **Excel tally sheet**: once the page has a scale and a log length, the **Tally sheet** table shows the sheet as it will download: the same columns, rounded girths, volumes and totals, in Times with boxed cells, and the party, vehicle number and date you type shown in its top row (with a `FACTOR` line and a `NOTE` column only when the sheet will have them). **Download Excel** writes those logs, in the table's order and without any you removed, as an `.xlsx` that follows the layout of the tally team's hand-kept sheet (`src/export_xlsx.py`): party, truck number and date in the top row, one row per log under `SR NO`, `LOG NO`, `LEN`, `GIRTH`, `ICBM`, `JAS CBM` and `CFT`, and a totals row. Fill in the party (remembered in the browser), the vehicle number (kept as capitals and digits, so `TN 69 BU 8041` becomes `TN69BU8041`) and the date (today by default, written `dd.mm.yyyy`). The file and its sheet are named from the last digits of the truck number and the date, for example `8041. 18.12.2026.xlsx` (`Logs. <date>.xlsx` when there is no vehicle number). The girth is pi x the log's diameter **rounded to the whole centimetre**, as a tape reads it, and every volume is worked out from that rounded girth by formulas in the sheet: ICBM = girth² x length (m) / 160000 (the quarter-girth rule the page uses), JAS CBM = ICBM / 0.7854, CFT = ICBM x 35.315. Correcting a girth in Excel therefore updates the log, the totals and the CFT, and the formulas also carry their results, so a viewer that does not calculate still shows numbers. Because each girth is rounded, the sheet's CFT total (the one in the table's heading) differs a little from the vehicle total above it, which works from the unrounded diameters; the page works the table out with the sheet's own formulas, and a test checks that its constants are the sheet's. When `volume_correction_factor` is set, it multiplies every ICBM and the sheet shows it in a labelled `FACTOR` cell (`J1`), so the correction is applied as on the page and can be seen. A `NOTE` column appears only when some log's size is an estimate (a floor log counted at the stack median) and marks it `median size, not measured`. The sheet prints one A4 page wide. It writes the marks on the page whether or not they have been saved as a checked count, so check the count first. The export needs `xlsxwriter` (in `requirements.txt`), and the tests read the generated workbook back to check its cells, formulas and totals.
+- **Check against the team's tally sheet**: under the editor, **Check against the team's tally sheet** reads the sheet for this truck (`.xlsx` as the team writes it, or `.csv`; columns are found by their headings, wherever the table starts, and the sheet's own total is cross-checked) and compares it with the logs as the page shows them now. The sheet lists logs, not where they lie in the photo, so the photo is compared as a group: the count; the shape of the sizes (each size over its own median, from the smallest log to the largest, which needs no scale); how much more spread out the photo's sizes are than the tape's (read as per-log noise if the tape is exact); and, once a scale is set, the median log and the cft by the sheet's own formulas. It also says whether the photo's THIN logs are backed by the sheet, and when a median that is too small is offset by a spread that is too wide, so that a matching volume is not read as proof that the sizes are right. `POST /compare/tally` is the same check for scripts. Sheets in the repo: the 8041 sheet has no photo; the hazy rear photo of TN69 BD1967 has the CREST sheet (54 logs, 363.07 cft).
 - **Photo checks (retake while the truck is still there)**: every rear photo is checked for blur, a stack that is too dark, a stack running off the edge of the photo, and (when `rear_audit.reference_marker_cm` is set) a reference board that is missing or turned away from the camera. Glare, a low-resolution photo and very small logs are listed as notes. The result is in the report (`metadata.photo_checks`), is stored with each set's photo, and shows on the page as a red *Retake this photo* panel with the reasons (amber for notes only, green when nothing was found); on the Truck loads tab the set's *Retake* button is highlighted and the reasons are listed under the photo. The limits in `src/photo_quality.py` were set from the three sample photos and blurred, darkened and brightened copies of them, so treat them as a starting point and check them against the pilot photos. On a phone each set is shown as a card and the tables scroll sideways instead of overflowing.
 - **Pilot before the study**: `docs/pilot_protocol.md` describes a pilot of 5 to 10 trucks that answers six practical questions before the 30-load study (does the bay-camera count work on the real fixed camera, what a set is, whether the reference board is visible in each photo, whether the photos of one truck can be matched, how the photo count goes wrong, whether hand counting is workable). For each truck, put the videos and photos in `data/pilot/<plate>_<date>/` with a `sheet.csv` of the hand counts (`python scripts/pilot_intake.py --template` prints the layout), then `python scripts/pilot_intake.py data/pilot/<truck>` (the server must be running) creates the truck on the **Truck loads** tab, counts every set's video and photo, prints the hand, camera and photo counts side by side with the pilot checks (board found in x of y photos, photos matched in x of y pairs, camera against hand), and writes `pilot_truth.csv` for `scripts/study_report.py`. The photo counts are drafts until a person saves the checked count on the page. The script has only been run against the test app with made-up files; there has been no real pilot yet.
 - **Tape-measure study**: `docs/tape_measure_study.md` explains how to run a study of about 30 loads, hand-tallying each set while loading and tape-measuring the finished load. `python scripts/study_report.py --truth study_truth.csv` (`--template` prints the file layout) reads those tallies, the saved loads and the saved photo results and prints: the bay camera's count of each set against the hand tally; each photo's total as the audit drew it (draft) and after a person checked it; the new-log count of each set as the page shows it; whether the camera/photo cross-check caught the errors (counts that agreed but were both wrong are listed separately, because the check cannot see them); and the cft against the tape volume with the `volume_correction_factor` and `volume_error_pct` to paste into the config. A load whose photo count differs from its hand tally is shown but kept out of the correction fit, so the factor does not absorb missing logs. Optional tape-measured log diameters (`--diameters`) separate a wrong scale from taper and bark. The script has only been run on made-up data so far; no real study has been done.
@@ -336,6 +343,26 @@ python scripts/eval_rear_corrections.py
 
 Flags: `--config`, `--corrections-dir`, `--session` (score one record), `--with-model` (also run the detector model; off by default because the model finds nothing on these photos). The numbers are only as independent as the records: the pass was tuned on the same three photos, so treat them as a regression check, not as an accuracy estimate for new loads.
 
+### Scoring the Rear Audit Against Tally Sheets (held out)
+
+`config/held_out.json` lists scenes: a rear photo, that truck's hand tally sheet, and the truck body's width as the scale (read off the photo at several heights, so the scale carries a range). `scripts/eval_held_out.py` runs the audit on each photo, compares it with the sheet (`src/tally_compare.py`) and holds the result against the baseline recorded in the manifest.
+
+```bash
+python scripts/eval_held_out.py                      # run the full audit (loads the models) on every scene
+python scripts/eval_held_out.py --no-model           # shape-finding only: quicker, less memory
+python scripts/eval_held_out.py --report saved.json --scene NAME   # score a saved report instead of running the audit
+python scripts/eval_held_out.py --write-baseline     # record this result as the bar to hold
+```
+
+It exits 0 when no scene is worse than its baseline, 1 when one is worse (or the audit refuses a photo), and 2 when no scene could be scored, so a machine without the files does not pass silently. A figure counts as worse only beyond a small slack (count error: any more; sorted sizes and noise: 1 to 1.5 points; cft: 2 points), which absorbs the run-to-run wobble of the shape finders.
+
+Rules that keep it honest:
+
+- **Check, never tune.** No threshold, rule or constant in `src/` may be chosen by looking at a scene's tally figures. A rule fitted to them would pass this check and say nothing about the next truck.
+- **The hazy photo is only partly held out.** It was used while the audit was developed (the outer-edge search, the SAM check and the shrink rule were all looked at on it), so its count is not a test on an unseen scene; the manifest says so (`photo_used_in_development`) and every run prints it. What was never used is the tally: the sizes and the volume are an honest check. A full test needs a truck photographed and tallied after the work is finished, added as a new scene.
+- **The baseline is "no worse than the day it was recorded"**, not an accuracy. On the hazy photo that day: count 54 of 54, sorted sizes 3.6% apart on average, the photo's sizes about 7.6% noisier per log than the tape's, cft 0.6% under the sheet (between 2.2% under and 2.0% over for the scale's own uncertainty; the 245 cm is the outside width of the body, read on the side walls, and the wider tailboard would give 6% under). The cft match is partly two errors cancelling (a median 3.6% too small, a spread too wide), so it is not evidence that the sizes are right.
+- **One scene is one truck.** Add scenes as real photos and sheets arrive; the baseline is per scene.
+
 ## FastAPI Endpoints
 
 Static artifacts (annotated snapshots, annotated videos, JSON reports) are mounted at `/outputs` from `config.paths.outputs_dir`.
@@ -355,6 +382,7 @@ Static artifacts (annotated snapshots, annotated videos, JSON reports) are mount
 | `GET` | `/` | — | Demo page |
 | `POST` | `/corrections/rear` | JSON `{"session_id", "marks", "removed_log_ids"}` plus optional `cm_per_px`, `log_length_m`, `scale_source` | Saves a hand-checked rear count (with its quarter-girth `volume`, corrected by `volume_correction_factor`, when the scale and length are given) and, when complete, training labels |
 | `POST` | `/export/rear-xlsx` | JSON `{"logs": [{"diameter_cm", "estimated"}], "log_length_m", "vehicle", "party", "date"}` (the last three optional) | Returns the logs as an Excel tally sheet: girths rounded to the whole cm, volumes as formulas, `volume_correction_factor` applied. The file name is in `Content-Disposition` and the total cft in the `X-Total-Cft` header. 1-2000 logs of 1-300 cm and a length up to 30 m; anything outside, or a vehicle or party over 40 characters, is refused with `422` |
+| `POST` | `/compare/tally` | Multipart `file` (the tally sheet, `.xlsx` or `.csv`, up to 5 MB) + form `diameters_px` (JSON list of the stack logs' diameters in photo pixels), optional `cm_per_px`, `log_length_m`, `photo_count` (the stack count when some logs have no outline) | The photo's logs compared with the sheet as a group: `sheet` (its logs, heading, totals, warnings) and `comparison` (count, size quantiles, spread and noise, median and cft at the scale, THIN check, plain-language `notes`); `400` with a plain message for a file that is not a tally sheet |
 | `POST` | `/analyze/tags` | Multipart `file` | Runs `TagReaderPipeline` and returns tags with `/outputs/...` crop URLs |
 | `POST` | `/live/stream` | JSON as `/analyze/stream` (`max_seconds` optional) | Starts a background live analysis; `409` if one is running |
 | `POST` | `/live/video` | Multipart `file` (+ optional query `roi_profile`) | Starts a background analysis of an uploaded clip |

@@ -1,0 +1,32 @@
+{
+  "about": "Scenes for scripts/eval_held_out.py: a rear photo plus the truck's hand tally sheet, to check the audit against, never to tune it on. See that script's docstring for the rules. Paths are relative to the project folder; a scene whose files are not on this machine is skipped.",
+  "scenes": [
+    {
+      "name": "crest_tn69bd1967_2026-12-22",
+      "photo": "TEST/PHOTO-2026-12-22-17-31-28.jpg.jpeg",
+      "tally": "TEST/CREST-22.12.2026.K-GRADE-Last-54-Logs.xlsx",
+      "scale": {
+        "width_cm": 245,
+        "width_px": [
+          624,
+          632,
+          637
+        ],
+        "width_is": "outside width of the truck body (stated by the user), read on the side walls at the log rows: 637 px at y=640, 632 at y=720, 627 at y=807, 624 at y=870; the white tailboard is wider (651 px) and was not used"
+      },
+      "photo_used_in_development": true,
+      "note": "Hazy handheld photo of truck TN69 BD1967. The sheet is tied to the photo only by date (22.12.2026) and by its 54 logs; it does not name the truck.",
+      "baseline": {
+        "recorded": "2026-12-23",
+        "source": "audit",
+        "metrics": {
+          "count_error": 0.0,
+          "rank_mean_abs_diff_pct": 3.58,
+          "noise_pct": 7.61,
+          "cft_error_pct": 0.61,
+          "thin_unbacked": 2.0
+        }
+      }
+    }
+  ]
+}
