@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 440" width="760" height="440" role="img" aria-labelledby="t d" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+<title id="t">Log sizes in one photo against the team's tally sheet</title>
+<desc id="d">Sorted log diameters divided by each group's own median, from the smallest to the largest log. The photo is slightly more spread out than the tape tally.</desc>
+<rect width="760" height="440" fill="#ffffff"/>
+<text x="78" y="30" font-size="17" font-weight="600" fill="#1f2933">Log sizes: photo audit against the tape tally</text>
+<text x="78" y="50" font-size="12" fill="#52606d">One truck, 54 logs. Each size is divided by its own group's median, so no scale is needed.</text>
+<line x1="78" y1="364.0" x2="730" y2="364.0" stroke="#e3e7ea" stroke-width="1"/>
+<text x="68" y="368.0" font-size="12" text-anchor="end" fill="#52606d">0.6</text>
+<line x1="78" y1="292.5" x2="730" y2="292.5" stroke="#e3e7ea" stroke-width="1"/>
+<text x="68" y="296.5" font-size="12" text-anchor="end" fill="#52606d">0.8</text>
+<line x1="78" y1="221.0" x2="730" y2="221.0" stroke="#e3e7ea" stroke-width="1" stroke-dasharray="5 4"/>
+<text x="68" y="225.0" font-size="12" text-anchor="end" fill="#52606d">1.0</text>
+<line x1="78" y1="149.5" x2="730" y2="149.5" stroke="#e3e7ea" stroke-width="1"/>
+<text x="68" y="153.5" font-size="12" text-anchor="end" fill="#52606d">1.2</text>
+<line x1="78" y1="78.0" x2="730" y2="78.0" stroke="#e3e7ea" stroke-width="1"/>
+<text x="68" y="82.0" font-size="12" text-anchor="end" fill="#52606d">1.4</text>
+<line x1="78.0" y1="364" x2="78.0" y2="369" stroke="#9aa5b1"/>
+<text x="78.0" y="384" font-size="12" text-anchor="middle" fill="#52606d">0%</text>
+<line x1="143.2" y1="364" x2="143.2" y2="369" stroke="#9aa5b1"/>
+<text x="143.2" y="384" font-size="12" text-anchor="middle" fill="#52606d">10%</text>
+<line x1="241.0" y1="364" x2="241.0" y2="369" stroke="#9aa5b1"/>
+<text x="241.0" y="384" font-size="12" text-anchor="middle" fill="#52606d">25%</text>
+<line x1="404.0" y1="364" x2="404.0" y2="369" stroke="#9aa5b1"/>
+<text x="404.0" y="384" font-size="12" text-anchor="middle" fill="#52606d">50%</text>
+<line x1="567.0" y1="364" x2="567.0" y2="369" stroke="#9aa5b1"/>
+<text x="567.0" y="384" font-size="12" text-anchor="middle" fill="#52606d">75%</text>
+<line x1="664.8" y1="364" x2="664.8" y2="369" stroke="#9aa5b1"/>
+<text x="664.8" y="384" font-size="12" text-anchor="middle" fill="#52606d">90%</text>
+<line x1="730.0" y1="364" x2="730.0" y2="369" stroke="#9aa5b1"/>
+<text x="730.0" y="384" font-size="12" text-anchor="middle" fill="#52606d">100%</text>
+<text x="404.0" y="414" font-size="12" text-anchor="middle" fill="#52606d">Position in the sorted list, smallest log to largest</text>
+<text transform="translate(20 221.0) rotate(-90)" font-size="12" text-anchor="middle" fill="#52606d">Diameter ÷ group median</text>
+<polyline points="78.0,307.5 143.2,282.5 241.0,264.3 404.0,221.0 567.0,194.5 664.8,185.6 730.0,150.2" fill="none" stroke="#2f6b4a" stroke-width="2.5" stroke-linejoin="round"/>
+<circle cx="78.0" cy="307.5" r="4" fill="#fff" stroke="#2f6b4a" stroke-width="2"/>
+<circle cx="143.2" cy="282.5" r="4" fill="#fff" stroke="#2f6b4a" stroke-width="2"/>
+<circle cx="241.0" cy="264.3" r="4" fill="#fff" stroke="#2f6b4a" stroke-width="2"/>
+<circle cx="404.0" cy="221.0" r="4" fill="#fff" stroke="#2f6b4a" stroke-width="2"/>
+<circle cx="567.0" cy="194.5" r="4" fill="#fff" stroke="#2f6b4a" stroke-width="2"/>
+<circle cx="664.8" cy="185.6" r="4" fill="#fff" stroke="#2f6b4a" stroke-width="2"/>
+<circle cx="730.0" cy="150.2" r="4" fill="#fff" stroke="#2f6b4a" stroke-width="2"/>
+<polyline points="78.0,339.3 143.2,280.0 241.0,249.2 404.0,221.0 567.0,183.5 664.8,154.5 730.0,117.0" fill="none" stroke="#d9822b" stroke-width="2.5" stroke-linejoin="round"/>
+<circle cx="78.0" cy="339.3" r="4" fill="#fff" stroke="#d9822b" stroke-width="2"/>
+<circle cx="143.2" cy="280.0" r="4" fill="#fff" stroke="#d9822b" stroke-width="2"/>
+<circle cx="241.0" cy="249.2" r="4" fill="#fff" stroke="#d9822b" stroke-width="2"/>
+<circle cx="404.0" cy="221.0" r="4" fill="#fff" stroke="#d9822b" stroke-width="2"/>
+<circle cx="567.0" cy="183.5" r="4" fill="#fff" stroke="#d9822b" stroke-width="2"/>
+<circle cx="664.8" cy="154.5" r="4" fill="#fff" stroke="#d9822b" stroke-width="2"/>
+<circle cx="730.0" cy="117.0" r="4" fill="#fff" stroke="#d9822b" stroke-width="2"/>
+<rect x="90" y="88" width="236" height="26" rx="4" fill="#f7f9fa" stroke="#e3e7ea"/>
+<line x1="100" y1="102" x2="122" y2="102" stroke="#2f6b4a" stroke-width="2.5"/><text x="128" y="106" font-size="12" fill="#1f2933">Tape tally (sheet)</text>
+<line x1="228" y1="102" x2="250" y2="102" stroke="#d9822b" stroke-width="2.5"/><text x="256" y="106" font-size="12" fill="#1f2933">Photo audit</text>
+</svg>
