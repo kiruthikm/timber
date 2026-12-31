@@ -19,7 +19,7 @@ Hand tally file (``--truth``), one row per line::
 
     load_id,set,true_logs,tape_cft,note
 
-* ``load_id``   - the id of the saved load (shown on the Truck loads tab).
+* ``load_id``   - the id of the saved load (shown in the address of the load's page).
 * ``set``       - the set number, with ``true_logs`` the logs *loaded in that set*, counted by
                   hand. Leave ``set`` empty for a row about the whole load: ``tape_cft`` is the
                   tape-measured volume of the whole load (same quarter-girth rule every time) and
@@ -53,6 +53,7 @@ for _path in (PROJECT_ROOT, PROJECT_ROOT / "scripts"):
 
 import calibrate_volume  # noqa: E402  (a sibling script)
 from src.loads import Load, LoadNotFound, LoadStore, SetResult, read_json, summarize_load  # noqa: E402
+from src.storage import open_records  # noqa: E402
 from src.schemas import AppConfig, load_settings  # noqa: E402
 
 TARGET_LOADS = 30
@@ -504,7 +505,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--truth", help="CSV of hand tallies (see above)")
     parser.add_argument("--diameters", help="optional CSV of tape-measured log diameters")
     parser.add_argument("--config", default="config/settings.yaml")
-    parser.add_argument("--outputs", help="outputs folder (default: paths.outputs_dir of the config)")
+    parser.add_argument("--outputs", help="folder with the photo reports (default: paths.outputs_dir of the config)")
     parser.add_argument("--json", help="also write the result as JSON to this file")
     parser.add_argument("--template", action="store_true", help="Print an example tally CSV and exit")
     args = parser.parse_args(argv)
@@ -522,7 +523,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
     cfg = load_settings(PROJECT_ROOT / args.config)
     outputs = Path(args.outputs) if args.outputs else PROJECT_ROOT / cfg.paths.outputs_dir
-    result = evaluate(LoadStore(outputs), truth, outputs, cfg, diameters)
+    result = evaluate(LoadStore(open_records(cfg.database)), truth, outputs, cfg, diameters)
     print(format_report(result))
     if args.json:
         Path(args.json).write_text(json.dumps(result, indent=2), encoding="utf-8")

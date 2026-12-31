@@ -1337,6 +1337,8 @@ class VideoLoadingPipeline:
             "max_seconds": max_seconds,
             "stopped_by_max_seconds": stopped_by_max_seconds,
             "stopped_by_request": stopped_by_request,
+            # The camera went away before anyone stopped the run, so the count may be only part of it.
+            "source_lost": live and not (stopped_by_request or stopped_by_max_seconds),
             "live": live,
             "roi_profile": resolved_roi_profile,
             "roi_polygon": roi_polygon.tolist() if roi_polygon is not None else [],

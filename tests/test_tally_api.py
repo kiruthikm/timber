@@ -28,7 +28,7 @@ def _app(tmp_path: Path, **rear_audit: float):
 
 
 def _sheet_bytes(diameters_cm: list[float] = DIAMETERS_CM) -> tuple[bytes, str]:
-    built = build_log_sheet([SheetLog(d) for d in diameters_cm], 3.8, vehicle="TN69BU8041", party="GREEN LAM", date_text="18.12.2026")
+    built = build_log_sheet([SheetLog(d) for d in diameters_cm], 3.8, vehicle="TN01AB1234", party="SAMPLE TIMBER", date_text="15.01.2026")
     return built.content, built.filename
 
 
@@ -44,8 +44,8 @@ def test_the_sheet_and_the_photo_are_compared_and_the_answer_names_both(tmp_path
         resp = _post(client, content=content, name=name, cm_per_px=0.4)
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["sheet"]["filename"] == "8041._18.12.2026.xlsx"  # the upload's name, made safe
-    assert body["sheet"]["logs"] == 8 and "GREEN LAM" in body["sheet"]["heading"]
+    assert body["sheet"]["filename"] == "1234._15.01.2026.xlsx"  # the upload's name, made safe
+    assert body["sheet"]["logs"] == 8 and "SAMPLE TIMBER" in body["sheet"]["heading"]
     comparison = body["comparison"]
     assert (comparison["photo_count"], comparison["tally_count"], comparison["count_difference"]) == (8, 8, 0)
     assert comparison["scale"]["cm_per_px"] == 0.4
@@ -94,9 +94,10 @@ def test_the_configured_thin_limit_decides_which_photo_logs_count_as_thin(tmp_pa
 def test_the_file_name_in_the_answer_cannot_carry_a_path(tmp_path: Path) -> None:
     content, _ = _sheet_bytes()
     with TestClient(_app(tmp_path)) as client:
-        resp = _post(client, content=content, name="..\\..\\secret folder\\tally sheet.xlsx")
-    assert resp.status_code == 200
-    assert resp.json()["sheet"]["filename"] == "tally_sheet.xlsx"
+        for name in ("..\\..\\secret folder\\tally sheet.xlsx", "../../secret folder/tally sheet.xlsx", "C:\\secret/tally sheet.xlsx"):
+            resp = _post(client, content=content, name=name)
+            assert resp.status_code == 200
+            assert resp.json()["sheet"]["filename"] == "tally_sheet.xlsx", name
 
 
 def test_problems_in_the_sheet_are_passed_on_as_warnings(tmp_path: Path) -> None:
@@ -179,7 +180,7 @@ def test_a_photo_chosen_as_the_sheet_gets_a_plain_400_not_a_server_error(tmp_pat
     """Found by driving the real page: the photo itself picked as the tally sheet used to be a 500."""
     photo_like = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01" + bytes(range(256)) * 400
     with TestClient(_app(tmp_path), raise_server_exceptions=False) as client:
-        for name in ("PHOTO-2026-12-22-17-31-28.jpg.jpeg", "photo.csv"):
+        for name in ("PHOTO-2026-01-20-10-00-00.jpg.jpeg", "photo.csv"):
             resp = _post(client, content=photo_like, name=name)
             assert resp.status_code == 400, (name, resp.text)
             assert resp.json()["detail"].startswith("That file")

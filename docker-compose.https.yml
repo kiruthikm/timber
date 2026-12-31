@@ -1,0 +1,29 @@
+# HTTPS for a server with its own domain name. Needs TIMBER_DOMAIN in .env, for example timber.example.com:
+#   docker compose -f docker-compose.yml -f docker-compose.https.yml up --build -d
+services:
+  timber-api:
+    ports: !override
+      - "127.0.0.1:8000:8000" # other computers get in through Caddy only
+    environment:
+      # Take the visitor's address and https from Caddy. Safe because port 8000 is closed to other computers.
+      - FORWARDED_ALLOW_IPS=*
+
+  caddy:
+    image: caddy:2
+    ports:
+      - "80:80" # for the certificate, and to send http on to https
+      - "443:443"
+    environment:
+      - TIMBER_DOMAIN=${TIMBER_DOMAIN:?Set TIMBER_DOMAIN in .env}
+      - TIMBER_APP=timber-api:8000
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data # the certificates
+      - caddy_config:/config
+    depends_on:
+      - timber-api
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

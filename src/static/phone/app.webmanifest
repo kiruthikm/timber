@@ -1,0 +1,2 @@
+{"name": "Timber", "short_name": "Timber", "start_url": "/", "scope": "/", "display": "standalone", "background_color": "#f1f3ef", "theme_color": "#12301f",
+ "icons": [{"src": "/phone/icon.svg", "sizes": "any", "type": "image/svg+xml"}]}

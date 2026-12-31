@@ -40,7 +40,7 @@ def _report(path: Path, sizes: list[float], *, floor: int = 0) -> Path:
 def _manifest(tmp_path: Path, *, developed: bool = True, baseline: dict | None = None, make_tally: bool = True) -> Path:
     tally = tmp_path / "tally.xlsx"
     if make_tally:
-        tally.write_bytes(build_log_sheet([SheetLog(d) for d in DIAMETERS_CM], 3.8, vehicle="TN69BU8041").content)
+        tally.write_bytes(build_log_sheet([SheetLog(d) for d in DIAMETERS_CM], 3.8, vehicle="TN01AB1234").content)
     scene: dict = {
         "name": "truck_a",
         "photo": str(tmp_path / "photo.jpg"),  # not needed when a saved report is scored

@@ -113,7 +113,7 @@ def test_error_stats_give_bias_typical_miss_and_the_share_within_tolerance() -> 
 
 def test_whole_study_scores_counts_cross_check_and_cft(tmp_path: Path) -> None:
     outputs = tmp_path / "out"
-    store = LoadStore(outputs)
+    store = load_store(outputs)
 
     # Load A: three sets, camera slightly off in set 3; photo drafts miss a log that the person adds in set 2.
     a = _load(store, "A", [10, 12, 9], [("a1", 10), ("a2", 22), ("a3", 30)])
@@ -175,7 +175,7 @@ def test_whole_study_scores_counts_cross_check_and_cft(tmp_path: Path) -> None:
 
 def test_loads_with_the_right_count_give_the_correction_factor_and_range(tmp_path: Path) -> None:
     outputs = tmp_path / "out"
-    store = LoadStore(outputs)
+    store = load_store(outputs)
     rows = []
     # The tape volume is 5%, 10% and 8% above what 40 cm logs give: the system reads about 7% low.
     for name, logs, tape_over in (("P", 20, 1.05), ("Q", 25, 1.10), ("R", 30, 1.08)):
@@ -195,7 +195,7 @@ def test_loads_with_the_right_count_give_the_correction_factor_and_range(tmp_pat
 
 
 def test_a_load_that_is_not_saved_is_reported_not_fatal(tmp_path: Path) -> None:
-    store = LoadStore(tmp_path / "out")
+    store = load_store(tmp_path / "out")
     truth = _truth(tmp_path / "t.csv", "NOPE_20261219_0000,1,10,,\n")
 
     result = sr.evaluate(store, truth, tmp_path / "out", _cfg())
@@ -207,7 +207,7 @@ def test_a_load_that_is_not_saved_is_reported_not_fatal(tmp_path: Path) -> None:
 
 def test_cumulative_tallies_stop_at_the_first_set_with_no_tally(tmp_path: Path) -> None:
     outputs = tmp_path / "out"
-    store = LoadStore(outputs)
+    store = load_store(outputs)
     load = _load(store, "D", [10, 12, 8], [("d1", 10), ("d2", 22), ("d3", 30)])
     for session, count in (("d1", 10), ("d2", 22), ("d3", 30)):
         _draft(outputs, session, count)
@@ -222,7 +222,7 @@ def test_cumulative_tallies_stop_at_the_first_set_with_no_tally(tmp_path: Path) 
 
 def test_a_photo_after_a_gap_is_scored_against_the_sets_it_covers(tmp_path: Path) -> None:
     outputs = tmp_path / "out"
-    store = LoadStore(outputs)
+    store = load_store(outputs)
     load = _load(store, "E", [10, 12, 8], [("e1", 10), None, ("e3", 30)])
     truth = _truth(tmp_path / "t.csv", f"{load},1,10,,\n{load},2,12,,\n{load},3,8,,\n")
 
@@ -235,7 +235,7 @@ def test_a_photo_after_a_gap_is_scored_against_the_sets_it_covers(tmp_path: Path
 
 def test_set_only_photos_are_scored_against_their_own_set(tmp_path: Path) -> None:
     outputs = tmp_path / "out"
-    store = LoadStore(outputs)
+    store = load_store(outputs)
     load = _load(store, "F", [10, 12], [("f1", 10), ("f2", 11)], scope="set_only")
     _draft(outputs, "f1", 10)
     _draft(outputs, "f2", 9)
@@ -249,7 +249,7 @@ def test_set_only_photos_are_scored_against_their_own_set(tmp_path: Path) -> Non
 
 def test_the_photo_cft_is_left_out_when_it_has_no_scale(tmp_path: Path) -> None:
     outputs = tmp_path / "out"
-    store = LoadStore(outputs)
+    store = load_store(outputs)
     load = _load(store, "G", [5], [("g1", 5)])
     _draft(outputs, "g1", 5)
     truth = _truth(tmp_path / "t.csv", f"{load},1,5,,\n{load},,5,300,\n")
@@ -262,7 +262,7 @@ def test_the_photo_cft_is_left_out_when_it_has_no_scale(tmp_path: Path) -> None:
 
 def test_too_few_loads_for_a_correction_says_so(tmp_path: Path) -> None:
     outputs = tmp_path / "out"
-    store = LoadStore(outputs)
+    store = load_store(outputs)
     load = _load(store, "H", [20], [("h1", 20)])
     _draft(outputs, "h1", 20)
     _checked(outputs, "h1", [160.0] * 20)
@@ -277,7 +277,7 @@ def test_too_few_loads_for_a_correction_says_so(tmp_path: Path) -> None:
 
 def test_the_photo_diameter_is_compared_with_the_tape_only_when_the_scale_was_measured(tmp_path: Path) -> None:
     outputs = tmp_path / "out"
-    store = LoadStore(outputs)
+    store = load_store(outputs)
     good = _load(store, "I", [4], [("i1", 4)])
     guessed = _load(store, "J", [4], [("j1", 4)])
     _checked(outputs, "i1", [160.0, 160.0, 170.0, 150.0], cm_per_px=0.25, scale_source="reference_board")  # 40 cm average
@@ -305,12 +305,15 @@ def test_the_diameter_file_is_checked(tmp_path: Path) -> None:
         sr.read_diameters_csv(path)
 
 
-def test_the_command_prints_a_template_and_a_report_and_writes_json(tmp_path: Path, capsys) -> None:
+def test_the_command_prints_a_template_and_a_report_and_writes_json(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sr, "open_records", lambda _config: records_in(tmp_path / "out"))
     assert sr.main(["--template"]) == 0
     assert capsys.readouterr().out.startswith("load_id,set,true_logs,tape_cft,note")
 
     outputs = tmp_path / "out"
-    store = LoadStore(outputs)
+    store = load_store(outputs)
     load = _load(store, "K", [10], [("k1", 10)])
     _draft(outputs, "k1", 10)
     truth_path = tmp_path / "t.csv"
@@ -324,3 +327,4 @@ def test_the_command_prints_a_template_and_a_report_and_writes_json(tmp_path: Pa
     truth_path.write_text("load_id,set,true_logs,tape_cft,note\nK,1,,,\n", encoding="utf-8")
     assert sr.main(["--truth", str(truth_path), "--outputs", str(outputs)]) == 2
     assert "Cannot read the study files" in capsys.readouterr().out
+from tests.stores import load_store, records_in

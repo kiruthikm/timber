@@ -204,7 +204,7 @@ def check_photo(
             checks.append(
                 PhotoCheck(
                     code="board_missing", severity="note" if has_other_scale else "retake",
-                    message="The reference board was not found. Hold it flat against the log ends, facing the camera, "
+                    message="The size board was not found. Hold it flat against the log ends, facing the camera, "
                     "with all of it in the photo."
                     + (" The camera setup scale is used instead." if has_other_scale else " Without it the cft has no real scale."),
                 )
@@ -215,7 +215,7 @@ def check_photo(
                 checks.append(
                     PhotoCheck(
                         code="board_tilted", severity="retake", value=round(ratio, 3),
-                        message="The reference board is turned away from the camera, so the scale is off. "
+                        message="The size board is turned away from the camera, so the scale is off. "
                         "Hold it square to the camera, flat against the log ends.",
                     )
                 )

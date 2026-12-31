@@ -1,10 +1,11 @@
 """Pydantic data contracts and configuration loader for the Timber CV prototype."""
 
+import os
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Annotated, Any, Literal, Mapping, Optional
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 SizeFlag = Literal["NORMAL", "SHORT", "THIN", "SHORT_AND_THIN"]
 
@@ -191,6 +192,9 @@ class RearAuditConfig(BaseModel):
     # moved onto it, and a clean round log-sized mask that touches the stack and overlaps no circle is
     # added. Needs the zero-shot model mode (it loads SAM); costs roughly 10-15 s of CPU per photo.
     sam_check: bool = True
+    # Count log ends from SAM outlines of the whole stack, and use the circle finders only when no stack
+    # is found that way. Needs the zero-shot model mode; roughly 30-40 s of CPU for a full stack.
+    outline_finder: bool = True
     # Where the truck bed is in the photo, as shares of its width and height (left, top, right, bottom),
     # for a camera that does not move. The circle finders search only there and a circle centred outside
     # it is dropped. None: the stack is found without it, which cannot tell a yard log behind the truck from a log in it.
@@ -215,6 +219,78 @@ class LoadsConfig(BaseModel):
     # Match the logs of each photo with the photo before it, so the new logs of a set are found one
     # by one instead of by subtracting counts. Off: counts are subtracted.
     match_photos: bool = True
+    # The usual lengths of the logs in metres, offered as buttons. ``rear_audit.log_length_m`` is filled in.
+    log_lengths_m: list[Annotated[float, Field(ge=0.3, le=30.0)]] = Field(default_factory=list, max_length=12)
+
+
+class UploadsConfig(BaseModel):
+    """The largest files the server accepts, in megabytes."""
+
+    max_photo_mb: int = Field(default=40, ge=1)
+    max_video_mb: int = Field(default=2048, ge=1)
+
+
+class LoginConfig(BaseModel):
+    """Who may use the app."""
+
+    required: bool = True
+    days: float = Field(default=14.0, gt=0.0, le=365.0)  # how long a sign-in lasts
+
+
+class MeasurementConfig(BaseModel):
+    """Measuring a log on the ground, one cut face at a time, and the rule it is paid by (``src/yard``)."""
+
+    model_config = ConfigDict(extra="forbid")  # a name typed wrong is an error, not ignored
+
+    # The printed marker held level with the cut face. None: the size board of ``rear_audit``.
+    marker_cm: Optional[float] = Field(default=None, gt=0.0)
+    marker_ids: Optional[list[int]] = Field(default=None, max_length=64)
+    # The commercial rule: which diameter of a face counts, and which end.
+    basis: Literal["area", "tape", "narrowest"] = "area"
+    end: Literal["lower", "average"] = "lower"
+    rule_confirmed: bool = False  # True once the business has said that this is how logs are paid
+    # Ends that differ by more than this share of the bigger one may belong to two logs, so a person is asked. None: never.
+    end_difference_pct: Optional[float] = Field(default=30.0, gt=0.0, lt=100.0)
+    # Lens corrections made by scripts/calibrate_camera.py, one file per phone. None are needed to start.
+    lenses_dir: str = "data/private/lenses"
+
+
+class TimberIdConfig(BaseModel):
+    """When a cut face counts as the same log. See docs/timberid.md before changing a limit."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    accept_points: int = Field(default=25, ge=8)  # matching points that lie the same way on both faces
+    review_points: int = Field(default=12, ge=4)  # fewer than ``accept_points``, enough for a person to look
+    lead: float = Field(default=2.0, ge=1.0)  # the best log must have this many times the points of the next one
+    min_spread: float = Field(default=0.12, ge=0.0, le=1.0)  # share of the face the matching points reach over
+    min_face_px: int = Field(default=90, ge=40)  # narrower faces show too little of the wood
+    shortlist: int = Field(default=5, ge=1, le=50)  # logs compared closely for each face
+
+
+class YardConfig(BaseModel):
+    """The digital inventory."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id_prefix: str = Field(default="TL", pattern=r"^[A-Z]{1,6}$")  # log numbers look like TL-000123
+    photos_dir: str = "yard"  # inside paths.outputs_dir
+
+
+class DatabaseConfig(BaseModel):
+    """Where loads and accounts are kept (``src/storage.py``)."""
+
+    use: Literal["sqlite", "postgres"] = "sqlite"
+    sqlite_file: str = "data/private/timber.db"  # from the project folder; never inside outputs_dir
+    postgres_url_env: str = "TIMBER_DATABASE_URL"  # the variable with the address, which holds a password
+
+
+class ServerLogConfig(BaseModel):
+    """What the app writes about itself (``src/server_log.py``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    file: Optional[str] = "data/private/logs/timber.log"  # from the project folder; None: only in the window
 
 
 class PathsConfig(BaseModel):
@@ -236,6 +312,13 @@ class AppConfig(BaseModel):
     geometry: GeometryConfig = Field(default_factory=GeometryConfig)
     rear_audit: RearAuditConfig = Field(default_factory=RearAuditConfig)
     loads: LoadsConfig = Field(default_factory=LoadsConfig)
+    uploads: UploadsConfig = Field(default_factory=UploadsConfig)
+    login: LoginConfig = Field(default_factory=LoginConfig)
+    measurement: MeasurementConfig = Field(default_factory=MeasurementConfig)
+    timberid: TimberIdConfig = Field(default_factory=TimberIdConfig)
+    yard: YardConfig = Field(default_factory=YardConfig)
+    database: DatabaseConfig = Field(default_factory=DatabaseConfig)
+    server_log: ServerLogConfig = Field(default_factory=ServerLogConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
 
     def video_mode(self) -> str:
@@ -255,8 +338,21 @@ class AppConfig(BaseModel):
         return video_cfg
 
 
+def _with_environment(raw: dict[str, Any], environ: Mapping[str, str]) -> dict[str, Any]:
+    """``TIMBER__LOGIN__DAYS=30`` replaces ``days`` under ``login`` of the file: for servers where a file is awkward to edit."""
+    for name, value in environ.items():
+        if not name.upper().startswith("TIMBER__"):
+            continue
+        section, _, key = name.lower()[len("timber__"):].partition("__")
+        known = AppConfig.model_fields.get(section)
+        if known is None or key not in known.annotation.model_fields:
+            raise ValueError(f"{name} is not a setting. Write TIMBER__SECTION__NAME, as in config/settings.yaml.")
+        raw = {**raw, section: {**(raw.get(section) or {}), key: yaml.safe_load(value)}}
+    return raw
+
+
 def load_settings(config_path: str | Path = "config/settings.yaml") -> AppConfig:
-    """Load and validate application configuration from a YAML file.
+    """Load and validate application configuration from a YAML file and ``TIMBER__...`` environment variables.
 
     Args:
         config_path: Path to the YAML settings file.
@@ -274,4 +370,4 @@ def load_settings(config_path: str | Path = "config/settings.yaml") -> AppConfig
     with path.open("r", encoding="utf-8") as fh:
         raw_data = yaml.safe_load(fh) or {}
 
-    return AppConfig.model_validate(raw_data)
+    return AppConfig.model_validate(_with_environment(raw_data, os.environ))

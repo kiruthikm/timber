@@ -63,7 +63,7 @@ python scripts/score_video_counts.py --combine fold_1 fold_2 fold_3
 
 pools the three held-out scores. Do not leave out `--output`: its default is `models/best.pt`, the shipped counter.
 
-Each fold is a full training run. The README gives about 70 seconds per epoch for this size on an 8 GB CPU, so a fold is up to 1.5 hours and the three together half a working day. Training on a GPU or Colab is much faster.
+Each fold is a full training run. [Photo and video tools](photo_and_video_tools.md) gives about 70 seconds per epoch for this size on an 8 GB CPU, so a fold is up to 1.5 hours and the three together half a working day. Training on a GPU or Colab is much faster.
 
 `fold_3` holds out only the portrait clips and trains on landscape clips only, so it also tests a different camera view. Report it on its own as well as pooled. The real fixed camera will also be a view the model has not seen, so this is the harder and fairer question.
 
