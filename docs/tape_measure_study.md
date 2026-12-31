@@ -10,7 +10,7 @@ Plan for **30 loads**. Ten is enough for a first rough factor and range; the num
 
 ## What you need
 
-- The demo server running, with the bay camera counting each set (the **Truck loads** tab can take the video result into a set, or you can type the camera's count).
+- The demo server running, with the bay camera counting each set (the **Loading video** page can put its result into a set, or you can type the camera's count).
 - A printed reference board (`python scripts/make_reference_board.py`), with its marker side measured and set as `rear_audit.reference_marker_cm`. Without a board or a fixed-camera scale the cft cannot be compared.
 - A tally sheet per load, a tape measure, a phone.
 - Two people if possible: one loads and photographs, one counts by hand.
@@ -21,11 +21,11 @@ Take the loads as they come. Do not pick easy ones. Write down species, log leng
 
 ## For each load
 
-1. Open the **Truck loads** tab, enter the plate, keep the photo setting *the whole stack so far*, and add a set for each round. Write the load id on the tally sheet.
+1. Start the load with `POST /loads` (the server's `/docs` page has a form for it) with the plate, party and grade; its photos then each show *the whole stack so far*. Open it from the list of consignments and add a set for each round. Write the load id on the tally sheet.
 2. **During every set**, count the logs loaded in that set by hand and write the number down. Do this *before* looking at the screen, and never change it afterwards.
 3. Enter the bay camera's count for the set.
 4. After the set, take the phone photo from behind the truck with the board held flat against the log ends and the whole stack in frame, and upload it to that set. Do not move logs for the photo.
-5. Look at the photo's count, fix any wrong marks, and **Save checked count**. The automatic count (the draft) stays on file, so the study can compare it with the checked one. Do not upload a photo again under the same session id.
+5. Look at the photo's count, fix any wrong marks, and **Save this count**. The automatic count (the draft) stays on file, so the study can compare it with the checked one. Do not upload a photo again under the same session id.
 6. When loading is finished, measure the whole load with the tape by the rule the buyer pays on (use the same rule every time) and write down the cft. Count the logs on the finished truck.
 7. Optional but useful: tape-measure the end diameter of every log of a load, or of at least 15 spread across the stack. This separates a wrong scale from taper and bark.
 

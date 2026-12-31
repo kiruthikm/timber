@@ -8,7 +8,10 @@ uvicorn[standard]>=0.30.0
 python-multipart>=0.0.9
 pydantic>=2.0.0
 pyyaml>=6.0.1
-pillow>=10.0.0
+python-dotenv>=1.0.0
+psycopg[binary]>=3.2.0
+psycopg-pool>=3.2.0
+pillow>=10.1.0
 pytest>=8.0.0
 httpx>=0.27.0
 rapidocr>=3.0.0
@@ -19,3 +22,6 @@ clip @ git+https://github.com/ultralytics/CLIP.git
 
 # Excel tally sheet export (src/export_xlsx.py)
 xlsxwriter>=3.2.0
+
+# Memory figures in the reports of scripts/field_study.py (comes with ultralytics anyway)
+psutil>=5.9.0

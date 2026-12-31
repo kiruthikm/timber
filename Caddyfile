@@ -1,0 +1,5 @@
+# HTTPS in front of the app. Caddy gets and renews the certificate for TIMBER_DOMAIN by itself.
+# TIMBER_APP is where the app listens; without it, on this same computer.
+{$TIMBER_DOMAIN} {
+	reverse_proxy {$TIMBER_APP:127.0.0.1:8000}
+}

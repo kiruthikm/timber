@@ -12,6 +12,7 @@ services:
       - ./config:/app/config
       - ./data:/app/data
     environment:
+      - TIMBER_DATABASE_URL  # from the .env file; only for database.use postgres
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
     deploy:

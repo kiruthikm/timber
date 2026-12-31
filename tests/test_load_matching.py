@@ -49,7 +49,7 @@ def _write_source(outputs: Path, session: str) -> None:
 
 
 def _load_with_two_photos(tmp_path: Path, first, second):
-    store = LoadStore(tmp_path)
+    store = load_store(tmp_path)
     load = store.create("MATCH 1")
     store.add_set(load.load_id)
     store.add_set(load.load_id)
@@ -130,7 +130,7 @@ def test_set_only_loads_are_not_matched(tmp_path: Path) -> None:
     first, second = _stack(4), _stack(5)
     for session, circles in (("photo_one", first), ("photo_two", second)):
         _write_report(tmp_path, session, circles)
-    store = LoadStore(tmp_path)
+    store = load_store(tmp_path)
     load = store.create("SETONLY", photo_scope="set_only")
     store.add_set(load.load_id)
     store.add_set(load.load_id)
@@ -159,7 +159,7 @@ def test_a_photo_in_the_middle_of_a_gap_is_matched_with_the_last_photo(tmp_path:
     first, third = _stack(3), _stack(5)
     for session, circles in (("photo_one", first), ("photo_three", third)):
         _write_report(tmp_path, session, circles)
-    store = LoadStore(tmp_path)
+    store = load_store(tmp_path)
     load = store.create("GAP")
     for _ in range(3):
         store.add_set(load.load_id)
@@ -217,7 +217,7 @@ def _three_photos(tmp_path: Path, second_reading: dict[int, float], third_readin
         _write_report(tmp_path, session, circles)
         _write_source(tmp_path, session)
         photos.append((session, circles))
-    store = LoadStore(tmp_path)
+    store = load_store(tmp_path)
     load = store.create("SIZES 1")
     for number, (session, circles) in enumerate(photos, start=1):
         store.add_set(load.load_id)
@@ -455,3 +455,4 @@ def test_the_strips_follow_the_choice(tmp_path: Path) -> None:
 
     assert before != after  # the chosen reading is drawn in green and labelled
     assert (tmp_path / undone.sets[1].sizes.disagree[0].picture).read_bytes() == before
+from tests.stores import load_store

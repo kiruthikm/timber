@@ -15,6 +15,24 @@ import numpy as np
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from src.detector import DetectionOutput, TimberDetector, is_out_of_memory
+from src.log_outlines import (
+    MAX_GROWTHS,
+    MIN_NEARER_ENDS,
+    OUTLINE_REACH,
+    LogOutline,
+    bitten_logs,
+    drop_dark_gaps,
+    drop_loose_oddities,
+    grid_points,
+    grown_region,
+    merge_outlines,
+    moved,
+    nearer_ends,
+    outline_from_mask,
+    select_log_ends,
+    stack_region,
+    with_local_contrast,
+)
 from src.geometry import classify_batch_sizes, estimate_circle_diameter_px
 from src.schemas import AppConfig, RearAuditReport, RearLogRecord, SizeFlag
 from src.photo_quality import (
@@ -28,7 +46,7 @@ from src.photo_quality import (
 from src.reference_board import BoardScale, find_board_scale
 from src.volume import LoadVolume, estimate_load_volume
 
-DetectionMethod = Literal["primary", "hough", "contour", "rescue", "floor_pole"]
+DetectionMethod = Literal["primary", "hough", "contour", "rescue", "outline", "floor_pole"]
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +68,14 @@ class _LogCandidate:
     rim_edge_cover: Optional[float] = None
 
 
+# A small file can unpack into a picture that fills the memory. Phones save 12 to 50 megapixels.
+MAX_PHOTO_MEGAPIXELS = 64
+_TOO_MANY_PIXELS = (
+    f"This photo has too many pixels (the limit is {MAX_PHOTO_MEGAPIXELS} megapixels). "
+    "Use the phone's normal photo mode."
+)
+
+
 def load_image_bgr(image_path: str | Path) -> np.ndarray:
     """Load an image file as an upright OpenCV BGR array respecting EXIF orientation.
 
@@ -61,7 +87,7 @@ def load_image_bgr(image_path: str | Path) -> np.ndarray:
 
     Raises:
         FileNotFoundError: If ``image_path`` does not exist.
-        ValueError: If the image cannot be decoded into a valid 3-channel array.
+        ValueError: If the image is too large or cannot be decoded into a valid 3-channel array.
     """
     path = Path(image_path)
     if not path.exists():
@@ -69,13 +95,17 @@ def load_image_bgr(image_path: str | Path) -> np.ndarray:
 
     try:
         with Image.open(path) as img:
+            if img.width * img.height > MAX_PHOTO_MEGAPIXELS * 1_000_000:
+                raise ValueError(_TOO_MANY_PIXELS)
             upright = ImageOps.exif_transpose(img)
             rgb = np.asarray(upright.convert("RGB"), dtype=np.uint8)
+    except Image.DecompressionBombError as exc:  # Pillow refuses the largest ones by itself
+        raise ValueError(_TOO_MANY_PIXELS) from exc
     except (UnidentifiedImageError, OSError) as exc:
-        raise ValueError(f"Unable to decode image file: {path}") from exc
+        raise ValueError(f"{path.name} could not be read as a photo. Use a JPG or PNG file.") from exc
 
     if rgb.size == 0 or rgb.ndim != 3 or rgb.shape[2] != 3:
-        raise ValueError(f"Invalid image data loaded from {path}")
+        raise ValueError(f"{path.name} holds no usable picture.")
 
     return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
@@ -140,13 +170,17 @@ def _is_overlapping_candidate(
     return False
 
 
+# With fewer circles than this their sizes and gaps cannot tell a log stack from other round shapes.
+MIN_LOGS_TO_JUDGE_STACK = 5
+
+
 def _looks_like_log_stack(candidates: list[_LogCandidate]) -> bool:
     """False when circles vary widely in size and overlap, which real log ends do not.
 
     A rule of thumb that does not catch every non-stack photo. On the sample truck
     the size spread is 0.15-0.18 and on rejected non-stack photos 0.29-0.71.
     """
-    if len(candidates) < 5:
+    if len(candidates) < MIN_LOGS_TO_JUDGE_STACK:
         return True
     diameters = np.array([c.diameter_px for c in candidates])
     centers = np.array([c.center_xy for c in candidates])
@@ -266,6 +300,15 @@ _SAM_SHRINK_MIN_INSIDE = 0.85  # share of the mask's disc that lies inside the c
 _SAM_SHRINK_MAX_CRESCENT = 0.76  # grey of the crescent over grey of the face
 _SAM_MAX_TOUCH_GAP = 0.25  # of the median diameter, from an added log's edge to an accepted log's
 _SAM_MAX_ADDED_SHARE = 0.15  # never add more than this share of the circles already accepted
+# Circles that SAM sees nothing round under are not log ends: on a side view of a truck the finders drew
+# 44 circles on bark, wheels and soil and SAM agreed with 3 (0.07); on rear photos it agreed with
+# 0.47-1.00 of them, even where a third of the circles were wrong. Later, ten photos of loaded trucks gave
+# 0.415-0.94 (the lowest with 25 of 56 circles wrong), and a picture from a game 0.30, which 0.25 let through.
+# One such picture is all there is, so the limit stays nearer to it than to the trucks' photos: refusing a
+# real stack costs more than a wrong count that a person looks at.
+_SAM_MIN_CONFIRMED_SHARE = 0.35
+_SAM_CONFIRM_SIZE_BAND = (0.7, 1.4)  # mask diameter over circle diameter
+_SAM_CONFIRM_SHIFT = 0.25  # centre offset, in circle diameters
 _SAM_MAX_PROMPTS = 300  # bounds the time and memory of one SAM call (about 0.8 MB of masks each)
 
 
@@ -350,7 +393,7 @@ def _share_inside(inner_xy: tuple[float, float], inner_diameter: float, outer_xy
 # and leave the finder's circle where the snapped one grew past it (a dark log, and a log half
 # behind a cloth).
 _REFINE_METHODS = ("hough", "contour")  # model masks and floor poles are left as they are
-_RIM_METHODS = ("hough", "contour", "rescue")  # circles found by shape: no model confidence
+_RIM_METHODS = ("hough", "contour", "rescue", "outline")  # circles found by shape: no model confidence
 _REFINE_MIN_EXISTING = 5
 _REFINE_MIN_EDGE_COVER = 0.50
 _REFINE_MAX_FIT_RMS = 0.08  # a clear rim is round; a rim that is not leaves the finder's circle
@@ -903,6 +946,12 @@ def _vote_circles(
     return kept, {"kept": len(kept), "dropped": dropped, "added": added}
 
 
+def _grid_line(origin: float, low: float, high: float, step: float) -> list[float]:
+    """Points ``step`` apart in ``low``..``high`` that continue the grid whose first cell starts at ``origin``."""
+    first = origin + (math.ceil((low - origin) / step - 0.5) + 0.5) * step
+    return [float(v) for v in np.arange(first, high, step)]
+
+
 def _sanitize_session_id(raw_id: str) -> str:
     """Normalize session identifier to safe filename characters."""
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_id).strip("_")
@@ -948,6 +997,10 @@ class RearAuditPipeline:
         self.circles_sam_added = 0  # logs the SAM check added on the last image
         self.circles_sam_shrunk = 0  # circles the SAM check shrank onto their log on the last image
         self.sam_check_ran = False  # whether SAM was asked on the last image
+        # Share of the last image's circles that SAM sees a round thing under; None when not asked.
+        self.sam_confirmed_share: Optional[float] = None
+        # Log ends of a stack in front of the counted one, seen in the last image and not counted.
+        self.nearer_ends_left_out = 0
         self.exposure_gain = 1.0  # gain applied to a dim last image before the finders (1.0 = none)
         # What the vote over variants did on the last image; None when it did not run.
         self.consensus: Optional[dict[str, Any]] = None
@@ -1768,6 +1821,16 @@ class RearAuditPipeline:
             loose.append(disc if disc.roundness >= _SAM_SHRINK_MIN_ROUNDNESS else None)
             discs.append(disc if disc.roundness >= _SAM_MIN_ROUNDNESS else None)
 
+        low_size, high_size = _SAM_CONFIRM_SIZE_BAND
+        confirmed = sum(
+            disc is not None
+            and low_size <= disc.diameter_px / circle.diameter_px <= high_size
+            and math.hypot(disc.center_xy[0] - circle.center_xy[0], disc.center_xy[1] - circle.center_xy[1])
+            <= _SAM_CONFIRM_SHIFT * circle.diameter_px
+            for circle, disc in zip(asked, loose)
+        )
+        self.sam_confirmed_share = confirmed / len(asked)
+
         prepared = _prepare_snap_image(image_bgr, stack, 0.5 * med_d)
         image_area_px = float(height * width)
 
@@ -1876,6 +1939,91 @@ class RearAuditPipeline:
                 current.append(added)
                 self.circles_sam_added += 1
         return current
+
+    def _find_by_outline(self, image_bgr: np.ndarray) -> list[_LogCandidate]:
+        """Log ends from SAM outlines of the whole stack; empty when no stack is found that way.
+
+        See ``src.log_outlines``. The bed region of a fixed camera limits where it looks.
+        """
+        if not self.config.rear_audit.outline_finder:
+            return []
+        look = getattr(self._detector, "faint_boxes", None)
+        ask = getattr(self._detector, "mask_logits_at_points", None)
+        if look is None or ask is None:
+            return []
+        height, width = image_bgr.shape[:2]
+        bed = self._bed_region_px(height, width)
+
+        def region_in(photo: np.ndarray) -> Optional[tuple[tuple[float, float, float, float], float]]:
+            boxes = look(photo)
+            if not isinstance(boxes, np.ndarray):
+                return None
+            if bed is not None and len(boxes):
+                middle = 0.5 * (boxes[:, :2] + boxes[:, 2:])
+                boxes = boxes[((middle >= bed[:2]) & (middle <= bed[2:])).all(axis=1)]
+            return stack_region(boxes, (height, width))
+
+        # Haze or a shaken hand can hide the whole stack from the first look. The clearer copy is only for
+        # finding where the stack is; the logs are outlined, and measured, on the photo itself.
+        found = region_in(image_bgr) or region_in(with_local_contrast(image_bgr))
+        if found is None:
+            return []
+        region, typical = found
+        limits = (0.0, 0.0, float(width), float(height))
+        if bed is not None:
+            limits = (float(bed[0]), float(bed[1]), float(bed[2]), float(bed[3]))
+            region = (
+                max(region[0], limits[0]), max(region[1], limits[1]),
+                min(region[2], limits[2]), min(region[3], limits[3]),
+            )
+        points, step = grid_points(region, typical)
+        gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+        outlines: list[LogOutline] = []
+        refused: list[tuple[np.ndarray, float]] = []
+        logs: list[LogOutline] = []
+        merged: list[LogOutline] = []
+        for _ in range(MAX_GROWTHS + 1):
+            x0, y0, x1, y1 = int(region[0]), int(region[1]), math.ceil(region[2]), math.ceil(region[3])
+            inside = [(x - x0, y - y0) for x, y in points]
+            try:
+                for index, logits, scores, scale in ask(image_bgr[y0:y1, x0:x1], inside, OUTLINE_REACH * typical):
+                    for mask, score in zip(logits, scores):
+                        odd: list[tuple[np.ndarray, float]] = []
+                        outline = outline_from_mask(mask, inside[index], scale, float(score), odd)
+                        refused.extend((rim + (x0, y0), sure) for rim, sure in odd)
+                        if outline is not None:
+                            outlines.append(moved(outline, x0, y0))
+            except Exception as exc:  # the circle finders can still count the photo
+                logger.warning("Outlining the logs failed: %s", exc)
+                return []
+            merged = merge_outlines(outlines, step)
+            logs = drop_dark_gaps(select_log_ends(merged, min(height, width)), gray)
+            wider = grown_region(region, limits, logs, typical)
+            if wider == region:
+                break
+            # Only the new strip is asked about; its points continue the same grid.
+            points = [
+                (x, y)
+                for y in _grid_line(region[1], wider[1], wider[3], step)
+                for x in _grid_line(region[0], wider[0], wider[2], step)
+                if not (region[0] <= x < region[2] and region[1] <= y < region[3])
+            ]
+            region = wider
+        logs = logs + bitten_logs(refused, logs, gray, step)
+        self.nearer_ends_left_out = len(nearer_ends(merged, logs))
+        candidates = [
+            _LogCandidate(
+                center_xy=o.center_xy,
+                diameter_px=o.diameter_px,
+                circularity=o.aspect,
+                area_px=math.pi * (0.5 * o.diameter_px) ** 2,
+                confidence=o.score,
+                method="outline",
+                ring_support=o.agreement,
+            )
+            for o in drop_loose_oddities(logs, image_bgr)
+        ]
+        return self._drop_off_stack_circles(image_bgr, candidates)
 
     def _augment_with_clahe_stack_pass(
         self,
@@ -2261,7 +2409,7 @@ class RearAuditPipeline:
             f"Median: {median_diameter_px:.1f}px | "
             f"Thin (<{ratio:.2f}x): {thin_count} | "
             f"Det: P={method_counts['primary']} H={method_counts['hough']} "
-            f"C={method_counts['contour']} R={method_counts['rescue']}"
+            f"C={method_counts['contour']} R={method_counts['rescue']} O={method_counts['outline']}"
             + (f" Pole={method_counts['floor_pole']}" if counting_floor else "")
         )
         if volume_cft is not None:
@@ -2326,6 +2474,8 @@ class RearAuditPipeline:
         self.circles_sam_added = 0
         self.circles_sam_shrunk = 0
         self.sam_check_ran = False
+        self.sam_confirmed_share = None
+        self.nearer_ends_left_out = 0
         self.consensus = None
         # The model sees the photo as taken; only the shape finders get the brightened copy.
         finder_bgr, self.exposure_gain = self._detection_image(image_bgr)
@@ -2344,7 +2494,11 @@ class RearAuditPipeline:
         )
 
         fallback_used = False
-        if self._should_run_fallback(len(primary_candidates)):
+        run_fallback = self._should_run_fallback(len(primary_candidates))
+        outlined = self._find_by_outline(finder_bgr) if run_fallback and not primary_candidates else []
+        if outlined:
+            candidates, fallback_used = outlined, True
+        elif run_fallback:
             candidates, fallback_used = self._augment_with_fallback(
                 finder_bgr, primary_candidates
             )
@@ -2594,7 +2748,11 @@ class RearAuditPipeline:
             if primary_filtered_count == 0
             else None
         )
-        wrong_view = view_alignment is not None and view_alignment >= MAX_EDGE_ALIGNMENT
+        aligned = view_alignment is not None and view_alignment >= MAX_EDGE_ALIGNMENT
+        unconfirmed = (
+            self.sam_confirmed_share is not None and self.sam_confirmed_share < _SAM_MIN_CONFIRMED_SHARE
+        )
+        wrong_view = aligned or unconfirmed
         stack_rejected = not allow_non_stack and (wrong_view or not looks_like_stack)
         if stack_rejected:
             stack_candidates = []
@@ -2645,6 +2803,25 @@ class RearAuditPipeline:
             has_other_scale=rear_cfg.pixel_to_cm is not None,
             view_alignment=view_alignment,
         )
+        if unconfirmed and not aligned:
+            photo_checks.insert(
+                0,
+                PhotoCheck(
+                    code="wrong_view", severity="retake", value=round(float(self.sam_confirmed_share or 0.0), 3),
+                    message="No log ends could be made out in this photo; it may be a side view of the load. "
+                    "Take the photo from directly behind the truck.",
+                ),
+            )
+        second_stack = self.nearer_ends_left_out >= MIN_NEARER_ENDS and bool(stack_candidates)
+        if second_stack:
+            photo_checks.insert(
+                0,
+                PhotoCheck(
+                    code="second_stack", severity="retake", value=float(self.nearer_ends_left_out),
+                    message=f"This photo shows more than one stack. Only the one behind was counted; at least {self.nearer_ends_left_out} "
+                    "log ends in front of it were not. Take one photo of each stack, or add the missing logs by hand.",
+                ),
+            )
         consensus = self.consensus
         if (
             consensus is not None
@@ -2676,7 +2853,7 @@ class RearAuditPipeline:
                 error_pct=rear_cfg.volume_error_pct,
             )
         logs: list[RearLogRecord] = []
-        method_counts = {"primary": 0, "hough": 0, "contour": 0, "rescue": 0, "floor_pole": 0}
+        method_counts = {"primary": 0, "hough": 0, "contour": 0, "rescue": 0, "outline": 0, "floor_pole": 0}
         for log_id, (cand, flag) in enumerate(zip(ordered_candidates, flags), start=1):
             method_counts[cand.method] += 1
             on_floor = cand.method == "floor_pole"
@@ -2744,10 +2921,15 @@ class RearAuditPipeline:
                 "circles_regrown": self.circles_regrown,
                 "circles_off_stack": self.circles_off_stack,
                 "sam_check": self.sam_check_ran,
+                "sam_confirmed_share": (
+                    None if self.sam_confirmed_share is None else round(self.sam_confirmed_share, 3)
+                ),
                 "circles_sam_moved": self.circles_sam_moved,
                 "circles_sam_added": self.circles_sam_added,
                 "circles_sam_shrunk": self.circles_sam_shrunk,
                 "looks_like_stack": looks_like_stack,
+                # A few round shapes can be anything: a person has to say that they are logs.
+                "too_few_to_tell": primary_filtered_count == 0 and 0 < len(stack_candidates) < MIN_LOGS_TO_JUDGE_STACK,
                 "view_alignment": None if view_alignment is None else round(view_alignment, 3),
                 "stack_rejected": stack_rejected,
                 # What to fix if the photo should be taken again (blur, dark, cut off, no board).

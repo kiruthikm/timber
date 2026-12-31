@@ -92,11 +92,12 @@ rear_audit:
   pixel_to_cm: null      # centimetres per pixel; only for a fixed camera that has been calibrated
   log_length_m: 3.8      # every log is cut to this length; with pixel_to_cm it gives the cft
   count_floor_logs: false  # logs lying on the truck floor in front of the stack are not counted
-  # Scale from a printed ArUco marker held flat against the log ends (scripts/make_reference_board.py).
-  # Set this to the measured side of its black square; a marker found in the photo overrides pixel_to_cm.
-  reference_marker_cm: null
+  # The size board: printed ArUco markers held level with the log ends (open /size-board.pdf to print them).
+  # The side of the black square, as measured with a ruler after printing. A board found in the photo
+  # overrides pixel_to_cm; null switches the board off.
+  reference_marker_cm: 15.0
   reference_marker_dictionary: DICT_4X4_50
-  reference_marker_ids: null   # e.g. [0, 1, 2, 3] to accept only those markers
+  reference_marker_ids: [0, 1]   # the markers on the board; null accepts any marker
   # Fit to tape-measured loads by scripts/calibrate_volume.py; 1.0 and null mean not calibrated yet.
   volume_correction_factor: 1.0
   volume_error_pct: null       # typical error of a total, shown as a range on the page
@@ -115,6 +116,9 @@ rear_audit:
   # per photo): a circle well off its log's mask is moved onto it, and a clean round log-sized mask that
   # touches the stack and overlaps no circle is added.
   sam_check: true
+  # Count log ends from SAM outlines of the whole stack (oval, cracked and half hidden ends too). The circle
+  # finders above are used only when no stack is found that way. Zero-shot model mode only; 30-40 s of CPU.
+  outline_finder: true
   # Where the truck bed is in the photo, [left, top, right, bottom] as shares of its width and height,
   # for a camera that does not move. The circle finders search only there and a circle centred outside
   # it is dropped. null: found without it, which cannot tell a yard log behind the truck from one in it.
@@ -129,6 +133,68 @@ loads:
   # Match each photo's logs with the previous photo's, one by one, to find which logs are new in a
   # set (cumulative loads). If the match is not trustworthy the counts are subtracted instead.
   match_photos: true
+  # The usual lengths of your logs in metres, offered as buttons in the load screens, for example
+  # [3.0, 3.8, 6.0]. rear_audit.log_length_m is the one filled in for a new load.
+  log_lengths_m: [3.8]
+
+uploads:
+  # Larger files are refused while they arrive. Raise max_video_mb for long or 4K clips.
+  max_photo_mb: 40
+  max_video_mb: 2048
+
+login:
+  # Everybody signs in with a name and a password. Switch this off only while the server listens on
+  # 127.0.0.1: without it, anybody who can reach the server sees and changes everything.
+  required: true
+  days: 14   # how long a sign-in lasts
+
+database:
+  # Where loads and accounts are kept. Photos, videos and their reports stay files under paths.outputs_dir.
+  #   sqlite   - one file on this computer, nothing to install
+  #   postgres - Neon, Supabase, Amazon RDS/Aurora or your own. Its address holds a password, so it goes in
+  #              the .env file (not in git) as TIMBER_DATABASE_URL=postgresql://...
+  # Changing this does not move the records: run scripts/copy_records.py first.
+  use: sqlite
+  sqlite_file: data/private/timber.db   # from the project folder; never inside outputs_dir
+
+server_log:
+  # What the app did and what failed, one line for each event, with the time (UTC). It never grows over 30 MB.
+  # null: only in the window the app runs in.
+  file: data/private/logs/timber.log   # from the project folder; never inside outputs_dir
+
+measurement:
+  # Measuring a log on the ground, one cut end at a time.
+  # The marker held beside the cut end. null: the size board above (rear_audit.reference_marker_cm and _ids).
+  marker_cm: null
+  marker_ids: null
+  # Which diameter of a cut end counts:
+  #   area      - the circle with the same area as the end, as this app has always used
+  #   tape      - what a tape round the end reads
+  #   narrowest - the smallest width across the end (minimum Feret)
+  basis: area
+  end: lower   # lower: the smaller of the two ends; average: the mean of both
+  # Set this to true once the business has said that logs are paid this way. Until then the app says that the rule is
+  # not confirmed. A log keeps the rule and the formula it was measured by, so changing this changes no older log.
+  rule_confirmed: false
+  # When one end is this much smaller than the other, the app asks whether both belong to the same log. The 30% is a
+  # starting value, not a measured one: set it by your own logs. null: never ask.
+  end_difference_pct: 30
+  # How much a phone's lens bends, measured by scripts/calibrate_camera.py. Optional.
+  lenses_dir: data/private/lenses
+
+timberid:
+  # When a cut end is a log seen before. Read docs/timberid.md before changing a limit, and score it again with
+  # scripts/field_study.py: a limit that is too low gives one log the name of another.
+  accept_points: 25   # matching points that lie the same way on both faces
+  review_points: 12   # from here up to accept_points a person looks at it
+  lead: 2.0           # the best log needs this many times the points of the next best
+  min_spread: 0.12    # share of the face the matching points must reach over
+  min_face_px: 90     # a face narrower than this in the photo is not read
+  shortlist: 5        # logs compared closely for each face
+
+yard:
+  id_prefix: TL       # log numbers look like TL-000123
+  photos_dir: yard    # inside paths.outputs_dir
 
 paths:
   raw_dir: data/raw

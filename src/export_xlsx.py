@@ -17,7 +17,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Sequence
+from typing import Optional, Sequence
 
 import xlsxwriter
 
@@ -30,6 +30,13 @@ CFT_PER_CBM = 35.315
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 ESTIMATED_NOTE = "median size, not measured"
 
+# The columns of the page with a line for each stack and one for the consignment, and how their numbers are shown.
+LEVEL_COLUMNS = (
+    ("", "0"), ("SR NO", "0"), ("LOGS", "0"), ("SHORTEST, M", "0.00"), ("LONGEST, M", "0.00"), ("AVERAGE GIRTH", "0.0"),
+    ("SMALLEST GIRTH", "0"), ("LARGEST GIRTH", "0"), ("GIRTH ESTIMATED", "0"), ("ICBM", "0.000"), ("JAS CBM", "0.000"),
+    ("CFT", "0.00"), ("FOUND BY APP", "0"), ("ADDED BY HAND", "0"), ("WRONG MARKS", "0"), ("FOUND BY APP, %", "0.0"),
+)
+
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]+")
 _FACTOR_CELL = "$J$1"  # shown only when the volumes are corrected; see build_log_sheet
 
@@ -40,6 +47,13 @@ class SheetLog:
 
     diameter_cm: float
     estimated: bool = False
+    note: str = ""  # said in the NOTE column
+    length_m: Optional[float] = None  # None: the length of the whole sheet
+
+    @classmethod
+    def from_girth(cls, girth_cm: int, note: str = "", length_m: Optional[float] = None) -> "SheetLog":
+        """A log whose girth is already known in whole centimetres."""
+        return cls(girth_cm / math.pi, note=note, length_m=length_m)
 
 
 @dataclass(frozen=True)
@@ -66,12 +80,12 @@ def _clean(text: str, limit: int) -> str:
 
 
 def _vehicle_number(vehicle: str) -> str:
-    """The truck number as the sheet writes it: capitals and digits, no spaces (TN69BU8041)."""
+    """The truck number as the sheet writes it: capitals and digits, no spaces (TN01AB1234)."""
     return re.sub(r"[^A-Za-z0-9]", "", vehicle or "").upper()[:20]
 
 
 def _short_vehicle(vehicle_number: str) -> str:
-    """What names the sheet and file: the last digits of the number (8041), else all of it."""
+    """What names the sheet and file: the last digits of the number (1234), else all of it."""
     tail = re.search(r"\d{1,4}$", vehicle_number)
     return tail.group() if tail else vehicle_number
 
@@ -81,7 +95,7 @@ def _date_text(date_text: str) -> str:
 
 
 def sheet_filename(vehicle: str, date_text: str) -> str:
-    """File name like ``8041. 18.12.2026.xlsx``; safe on Windows, whatever was typed."""
+    """File name like ``1234. 15.01.2026.xlsx``; safe on Windows, whatever was typed."""
     short = _short_vehicle(_vehicle_number(vehicle)) or "Logs"
     day = re.sub(r"[^0-9A-Za-z.\-]+", "-", _date_text(date_text)).strip("-.") or "undated"
     return f"{short}. {day}.xlsx"
@@ -95,13 +109,17 @@ def build_log_sheet(
     party: str = "",
     date_text: str = "",
     factor: float = 1.0,
+    sign_off: Optional[Sequence[tuple[str, str]]] = None,
+    levels: Optional[Sequence[Sequence[object]]] = None,
 ) -> LogSheet:
     """Write the logs, in order, as a tally sheet (see the module docstring).
 
     ``factor`` is the correction fitted to tape-measured loads. At 1.0 the sheet uses the plain
     formulas above. Otherwise the factor is written in a labelled cell (I1:J1) and multiplies
     every ICBM, so the sheet's total agrees with the page and the correction can be seen.
-    A column NOTE appears only when some log's size is an estimate rather than a measurement.
+    A column NOTE appears only when there is something to say about a log, such as a size that is an estimate.
+    ``levels`` (a line per stack and one for the consignment, in ``LEVEL_COLUMNS``) and ``sign_off``
+    (names with their values) each go on a page of their own.
     """
     if not logs:
         raise ValueError("There are no logs to put on the sheet.")
@@ -113,7 +131,7 @@ def build_log_sheet(
     vehicle_number = _vehicle_number(vehicle)
     sheet_name = _short_vehicle(vehicle_number) or "Logs"
     corrected = abs(factor - 1.0) > 1e-9
-    with_notes = any(log.estimated for log in logs)
+    with_notes = any(log.estimated or log.note for log in logs)
 
     buffer = io.BytesIO()
     workbook = xlsxwriter.Workbook(buffer, {"in_memory": True})
@@ -155,7 +173,8 @@ def build_log_sheet(
         row = index + 2  # zero-based; Excel's row number is row + 1
         excel_row = row + 1
         girth = round_girth_cm(log.diameter_cm)
-        icbm = girth * girth * length_m / ICBM_DIVISOR * scale
+        length = log.length_m or length_m
+        icbm = girth * girth * length / ICBM_DIVISOR * scale
         jas = icbm / JAS_DIVISOR
         cft = icbm * CFT_PER_CBM
         girths.append(girth)
@@ -165,7 +184,7 @@ def build_log_sheet(
 
         sheet.write_number(row, 0, index + 1, serial)
         sheet.write_number(row, 1, index + 1, log_number)
-        sheet.write_number(row, 2, length_m, length_format)
+        sheet.write_number(row, 2, length, length_format)
         sheet.write_number(row, 3, girth, girth_format)
         times_factor = f"*{_FACTOR_CELL}" if corrected else ""
         sheet.write_formula(
@@ -174,7 +193,7 @@ def build_log_sheet(
         sheet.write_formula(row, 5, f"=E{excel_row}/{JAS_DIVISOR:g}", volume_format, jas)
         sheet.write_formula(row, 6, f"=E{excel_row}*{CFT_PER_CBM:g}", cft_format, cft)
         if with_notes:
-            sheet.write_string(row, 7, ESTIMATED_NOTE if log.estimated else "", note_format)
+            sheet.write_string(row, 7, log.note or (ESTIMATED_NOTE if log.estimated else ""), note_format)
 
     first, last = 3, len(logs) + 2  # Excel row numbers of the first and last log
     total_row = len(logs) + 2
@@ -184,9 +203,34 @@ def build_log_sheet(
 
     sheet.set_column(0, 6, 10)
     if with_notes:
-        sheet.set_column(7, 7, 26)
+        sheet.set_column(7, 7, 44 if any(log.length_m for log in logs) else 26)
     sheet.set_paper(9)  # A4, as the hand-made sheet is printed
     sheet.fit_to_pages(1, 0)
+    if levels is not None:
+        page = workbook.add_worksheet("Stacks")
+        page.set_landscape()
+        page.set_paper(9)
+        page.fit_to_pages(1, 0)
+        page.set_column(0, len(LEVEL_COLUMNS) - 1, 13)
+        wrapped = style(bold=True, align="center", valign="vcenter", text_wrap=True, top=1, bottom=6)
+        for column, (text, number_format) in enumerate(LEVEL_COLUMNS):
+            page.write_string(0, column, text, wrapped)
+            for row, line in enumerate(levels, start=1):
+                shown = style(num_format=number_format, bold=row == len(levels), **cell)
+                value = line[column]
+                if value is None:
+                    page.write_blank(row, column, None, shown)
+                elif isinstance(value, str):
+                    page.write_string(row, column, value, shown)
+                else:
+                    page.write_number(row, column, value, shown)
+    if sign_off is not None:
+        page = workbook.add_worksheet("Sign-off")
+        page.set_column(0, 2, 18)
+        for row, (name, value) in enumerate(sign_off):
+            # write_string: a name that starts with "=" must stay text, never become a formula.
+            page.write_string(row, 0, name, title)
+            page.write_string(row, 1, value)
     workbook.close()
 
     return LogSheet(

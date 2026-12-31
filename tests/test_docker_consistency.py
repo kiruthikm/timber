@@ -15,10 +15,12 @@ IMPORT_TO_PIP_PKG = {
     "PIL": "pillow",
     "cv2": "opencv-python",
     "yaml": "pyyaml",
+    "dotenv": "python-dotenv",
+    "psycopg_pool": "psycopg-pool",
 }
 
 LOCAL_MODULES = {
-    "src", "detector", "geometry", "rear_audit", "schemas", "video_pipeline", "tag_reader",
+    "src", "scripts", "detector", "geometry", "rear_audit", "schemas", "sam_decoder", "video_pipeline", "tag_reader",
     "calibrate_volume", "prepare_dataset", "run_eval", "split_video_dataset",
 }
 OPTIONAL_MODULES = {"rapidocr_onnxruntime", "pytesseract"}  # older OCR fallbacks
@@ -72,7 +74,7 @@ def test_dockerfile_and_requirements_consistency() -> None:
     # Check every third-party top-level import across src/ and scripts/ is covered.
     stdlib = sys.stdlib_module_names
     imported_top: set[str] = set()
-    for py_file in list((PROJECT_ROOT / "src").glob("*.py")) + list(
+    for py_file in list((PROJECT_ROOT / "src").rglob("*.py")) + list(
         (PROJECT_ROOT / "scripts").glob("*.py")
     ):
         tree = ast.parse(py_file.read_text(encoding="utf-8"))

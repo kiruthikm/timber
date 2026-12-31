@@ -15,7 +15,9 @@ from fastapi.testclient import TestClient
 
 from src.api import create_app
 from src.detector import DetectionOutput
+from src.rear_audit import RearAuditPipeline, _LogCandidate
 from src.schemas import AppConfig
+from tests.stores import POSTGRES_URL
 from src.volume import quarter_girth_cft
 
 
@@ -104,8 +106,8 @@ def _build_test_config(tmp_path: Path) -> AppConfig:
     return cfg
 
 
-def _encode_dummy_jpg_bytes(width: int = 320, height: int = 240) -> bytes:
-    img = np.full((height, width, 3), 60, dtype=np.uint8)
+def _encode_dummy_jpg_bytes(width: int = 320, height: int = 240, shade: int = 60) -> bytes:
+    img = np.full((height, width, 3), shade, dtype=np.uint8)
     ok, buf = cv2.imencode(".jpg", img)
     assert ok
     return buf.tobytes()
@@ -133,11 +135,14 @@ def test_health_endpoint(tmp_path: Path) -> None:
     data = resp.json()
     assert data == {
         "status": "ok",
+        "database": "postgres" if POSTGRES_URL else "sqlite",
         "device": "cpu",
         "fp16": False,
         "mode": cfg.model.mode,
         "video_mode": cfg.model.mode,
         "video_model_ready": True,
+        "max_photo_mb": 40,
+        "max_video_mb": 2048,
     }
 
 
@@ -357,12 +362,11 @@ def _wait_for_live(client: TestClient, timeout_sec: float = 20.0) -> dict:
 
 
 def test_demo_page_and_tag_endpoint(tmp_path: Path) -> None:
-    """GET / serves the demo page and POST /analyze/tags handles good and bad photos."""
+    """The old tools address opens the list in the app, and POST /analyze/tags handles good and bad photos."""
     app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
     with TestClient(app) as client:
-        page = client.get("/")
-        assert page.status_code == 200
-        assert "Timber Loading Check" in page.text
+        page = client.get("/tools", follow_redirects=False)
+        assert page.status_code == 303 and page.headers["location"] == "/#/tools"
 
         resp = client.post(
             "/analyze/tags",
@@ -610,17 +614,17 @@ def test_rear_correction_applies_the_configured_correction_factor_and_range(tmp_
 # --- loads: sets of a truck load counted by the bay camera and by a phone photo -------------------
 
 
-def _upload_rear(client: TestClient, session: str, query: str = "") -> dict:
+def _upload_rear(client: TestClient, session: str, query: str = "", shade: int = 60) -> dict:
     resp = client.post(
         f"/analyze/rear-image?session_id={session}{query}",
-        files={"file": ("rear.jpg", io.BytesIO(_encode_dummy_jpg_bytes()), "image/jpeg")},
+        files={"file": ("rear.jpg", io.BytesIO(_encode_dummy_jpg_bytes(shade=shade)), "image/jpeg")},
     )
     assert resp.status_code == 200, resp.text
     return resp.json()
 
 
 def _new_load(client: TestClient, sets: int = 2, **body) -> str:
-    created = client.post("/loads", json={"plate": "TN 01 AB 1234", **body})
+    created = client.post("/loads", json={"plate": "TN 01 AB 1234", "party": "SAMPLE", "grade": "K", **body})
     assert created.status_code == 200, created.text
     load_id = created.json()["load_id"]
     for _ in range(sets):
@@ -660,9 +664,9 @@ def test_a_load_is_built_set_by_set_and_photo_and_camera_are_compared(tmp_path: 
         assert report["sets"][0]["photo_checked"] is True and report["sets"][0]["photo_count"] == 3
         assert report["sets"][0]["difference"] == 3 - draft["total_count"]
 
-        # Set 2: the same photo again. Photos are cumulative, so nothing new is seen,
+        # Set 2: another photo with the same logs. Photos are cumulative, so nothing new is seen,
         # while the camera counted 5 more logs: that set is flagged and the load needs review.
-        _upload_rear(client, "photo_set2", f"&load_id={load_id}&set_index=2")
+        _upload_rear(client, "photo_set2", f"&load_id={load_id}&set_index=2", shade=90)
         client.put(f"/loads/{load_id}/sets/2/video", json={"count": 5})
         report = client.get(f"/loads/{load_id}").json()["report"]
         assert report["sets"][1]["status"] == "mismatch" and report["sets"][1]["photo_new_count"] == draft["total_count"] - 3
@@ -697,7 +701,7 @@ def test_a_video_analysis_attaches_its_count_to_a_set(tmp_path: Path) -> None:
             files={"file": ("clip.mp4", io.BytesIO(clip), "video/mp4")},
         )
         assert resp.status_code == 200, resp.text
-        assert resp.json()["load"] == {"load_id": load_id, "set_index": 1}
+        assert resp.json()["load"] == {"load_id": load_id, "set_index": 1, "attached": True}
         video = client.get(f"/loads/{load_id}").json()["sets"][0]["video"]
         assert video == {"count": 2, "source": "session", "session_id": "bay_set1"}
 
@@ -764,7 +768,7 @@ def test_photo_checks_reach_the_report_and_the_set_the_photo_belongs_to(tmp_path
         # Checking the count keeps what was said about the photo; a session used later brings it along too.
         client.post("/corrections/rear", json={"session_id": "check_one", "marks": marks, "removed_log_ids": []})
         assert {c["code"] for c in client.get(f"/loads/{load_id}").json()["sets"][0]["photo"]["checks"]} == set(codes)
-        _upload_rear(client, "check_two")
+        _upload_rear(client, "check_two", shade=90)
         photo = client.put(f"/loads/{load_id}/sets/2/photo", json={"session_id": "check_two"}).json()["sets"][1]["photo"]
         assert {c["code"] for c in photo["checks"]} == set(codes)
 
@@ -778,7 +782,7 @@ def test_a_photo_needing_the_board_is_to_be_retaken_without_it(tmp_path: Path) -
         data = _upload_rear(client, "needs_board")
 
     checks = {c["code"]: c for c in data["metadata"]["photo_checks"]}
-    assert checks["board_missing"]["severity"] == "retake" and "reference board" in checks["board_missing"]["message"]
+    assert checks["board_missing"]["severity"] == "retake" and "size board" in checks["board_missing"]["message"]
     assert data["metadata"]["scale"]["warning"]  # the older scale warning is still there
 
 
@@ -792,8 +796,8 @@ def test_the_new_logs_of_a_set_are_found_by_matching_the_photo_with_the_one_befo
 
     with TestClient(app) as client:
         load_id = _new_load(client, sets=2)
-        for session, marks in (("match_one", first), ("match_two", second)):
-            _upload_rear(client, session)
+        for session, marks, shade in (("match_one", first, 60), ("match_two", second, 90)):
+            _upload_rear(client, session, shade=shade)
             saved = client.post("/corrections/rear", json={"session_id": session, "marks": marks, "removed_log_ids": []})
             assert saved.status_code == 200, saved.text
         client.put(f"/loads/{load_id}/sets/1/photo", json={"session_id": "match_one"})
@@ -827,8 +831,8 @@ def test_matching_can_be_switched_off_so_that_counts_are_subtracted(tmp_path: Pa
 
     with TestClient(app) as client:
         load_id = _new_load(client, sets=2)
-        for session in ("off_one", "off_two"):
-            _upload_rear(client, session)
+        for session, shade in (("off_one", 60), ("off_two", 90)):
+            _upload_rear(client, session, shade=shade)
             client.post("/corrections/rear", json={"session_id": session, "marks": marks, "removed_log_ids": []})
         client.put(f"/loads/{load_id}/sets/1/photo", json={"session_id": "off_one"})
         data = client.put(f"/loads/{load_id}/sets/2/photo", json={"session_id": "off_two"}).json()
@@ -854,14 +858,131 @@ def test_a_photo_that_is_not_a_log_stack_is_not_attached_to_a_set(tmp_path: Path
         assert client.get(f"/loads/{load_id}").json()["sets"][0]["photo"] is None
 
 
+class _FindsNoLogEnds(_StubApiDetector):
+    """The model finds nothing, so every mark comes from the shape finders (as on real photos)."""
+
+    def segment_rear_logs(self, image_bgr, conf=None):
+        return DetectionOutput.empty(*image_bgr.shape[:2])
+
+
+def _shape_finders_find(monkeypatch, count: int) -> None:
+    """Make the audit see ``count`` circles found by shape and none found by the model."""
+    found = [
+        _LogCandidate(center_xy=(40.0 + 55.0 * i, 120.0), diameter_px=48.0, circularity=1.0, area_px=1810.0,
+                      confidence=0.0, method="hough")
+        for i in range(count)
+    ]
+    monkeypatch.setattr(RearAuditPipeline, "_detect_ordered_candidates", lambda self, image: (found, 0, 0, True))
+    monkeypatch.setattr("src.rear_audit.edge_alignment", lambda *args: None)
+
+
+def test_a_photo_with_no_logs_is_never_the_count_of_a_set(tmp_path: Path) -> None:
+    app = create_app(config=_build_test_config(tmp_path), detector=_FindsNoLogEnds())  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        load_id = _new_load(client, sets=1)
+        for session, force in (("blank", ""), ("blank_forced", "&force=true")):
+            data = _upload_rear(client, session, f"&load_id={load_id}&set_index=1{force}")
+            assert data["total_count"] == 0
+            assert data["load"]["attached"] is False and "No logs" in data["load"]["message"]
+            put = client.put(f"/loads/{load_id}/sets/1/photo", json={"session_id": session})
+            assert put.status_code == 400 and "No logs" in put.json()["detail"]
+        assert client.get(f"/loads/{load_id}").json()["sets"][0]["photo"] is None
+
+        # A person who marks the logs that were missed can still use the photo.
+        mark = {"x": 80, "y": 100, "diameter_px": 48, "location": "stack", "source": "added"}
+        client.post("/corrections/rear", json={"session_id": "blank", "marks": [mark], "removed_log_ids": []})
+        data = client.put(f"/loads/{load_id}/sets/1/photo", json={"session_id": "blank"}).json()
+        assert data["sets"][0]["photo"]["count"] == 1 and data["sets"][0]["photo"]["checked"] is True
+
+
+def test_an_unusable_photo_does_not_replace_the_photo_a_set_already_has(tmp_path: Path, monkeypatch) -> None:
+    app = create_app(config=_build_test_config(tmp_path), detector=_FindsNoLogEnds())  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        load_id = _new_load(client, sets=1)
+        with monkeypatch.context() as patch:
+            _shape_finders_find(patch, 5)
+            good = _upload_rear(client, "good", f"&load_id={load_id}&set_index=1")
+        assert good["load"]["attached"] is True and "message" not in good["load"]
+        assert _upload_rear(client, "bad", f"&load_id={load_id}&set_index=1")["load"]["attached"] is False
+        assert client.get(f"/loads/{load_id}").json()["sets"][0]["photo"]["session_id"] == "good"
+
+
+def test_a_photo_with_very_few_logs_waits_for_a_person_to_confirm_it(tmp_path: Path, monkeypatch) -> None:
+    """Under five circles the "is this a stack?" test cannot judge, so a small load must be confirmed."""
+    app = create_app(config=_build_test_config(tmp_path), detector=_FindsNoLogEnds())  # type: ignore[arg-type]
+    _shape_finders_find(monkeypatch, 4)
+
+    with TestClient(app) as client:
+        load_id = _new_load(client, sets=1)
+        data = _upload_rear(client, "few", f"&load_id={load_id}&set_index=1")
+        assert data["total_count"] == 4  # the draft is still shown, to be checked
+        assert data["load"]["attached"] is False and "Only 4" in data["load"]["message"]
+        assert client.get(f"/loads/{load_id}").json()["sets"][0]["photo"] is None
+
+        # Confirmed by choosing the photo for the set, or by insisting when it is sent.
+        chosen = client.put(f"/loads/{load_id}/sets/1/photo", json={"session_id": "few"}).json()
+        assert chosen["sets"][0]["photo"]["count"] == 4
+        forced = _upload_rear(client, "few_forced", f"&load_id={load_id}&set_index=1&force=true")
+        assert forced["load"]["attached"] is True
+
+
+def test_a_camera_that_drops_out_does_not_overwrite_the_count_of_a_set(tmp_path: Path, monkeypatch) -> None:
+    class _DroppingCapture:
+        def __init__(self, source: str) -> None:
+            self.left = 4
+
+        def isOpened(self) -> bool:
+            return True
+
+        def get(self, prop_id: int) -> float:
+            return 25.0
+
+        def read(self):
+            self.left -= 1
+            return (True, np.full((240, 320, 3), 50, dtype=np.uint8)) if self.left >= 0 else (False, None)
+
+        def release(self) -> None:
+            return None
+
+    monkeypatch.setattr("src.video_pipeline._LatestFrameCapture", _DroppingCapture)
+    cfg = _build_test_config(tmp_path)
+    cfg.video.target_fps = 20.0
+    app = create_app(config=cfg, detector=_StubApiDetector())  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        load_id = _new_load(client, sets=1)
+        client.put(f"/loads/{load_id}/sets/1/video", json={"count": 37})
+        body = {"rtsp_url": "rtsp://camera.local/x", "load_id": load_id, "set_index": 1, "session_id": "cut_short"}
+        assert client.post("/live/stream", json=body).status_code == 200
+        report = _wait_for_live(client)["report"]
+
+        assert report["metadata"]["source_lost"] is True
+        assert report["load"]["attached"] is False and "stopped sending video" in report["load"]["message"]
+        video = client.get(f"/loads/{load_id}").json()["sets"][0]["video"]
+        assert video == {"count": 37, "source": "manual", "session_id": None}
+
+        # Reaching the asked-for length is a normal end, so that count is used.
+        monkeypatch.setattr(_DroppingCapture, "read", lambda self: (True, np.full((240, 320, 3), 50, dtype=np.uint8)))
+        assert client.post("/live/stream", json={**body, "session_id": "full", "max_seconds": 0.4}).status_code == 200
+        report = _wait_for_live(client)["report"]
+        assert report["metadata"]["source_lost"] is False and report["load"]["attached"] is True
+        assert client.get(f"/loads/{load_id}").json()["sets"][0]["video"]["session_id"] == "full"
+
+
 def test_load_requests_fail_clearly_for_unknown_loads_sets_and_bad_input(tmp_path: Path) -> None:
+    who = {"party": "SAMPLE", "grade": "K"}
     app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
     photo = {"file": ("r.jpg", io.BytesIO(_encode_dummy_jpg_bytes()), "image/jpeg")}
 
     with TestClient(app) as client:
-        assert client.post("/loads", json={"plate": "AB/12"}).status_code == 400
-        assert client.post("/loads", json={"plate": ""}).status_code == 422
-        assert client.post("/loads", json={"plate": "AB12", "photo_scope": "both"}).status_code == 422
+        assert client.post("/loads", json={"plate": "AB/12", **who}).status_code == 400
+        assert client.post("/loads", json={"plate": "", **who}).status_code == 422
+        assert client.post("/loads", json={"plate": "AB12", "photo_scope": "both", **who}).status_code == 422
+        for missing in ({}, {"party": "SAMPLE"}, {"grade": "K"}, {"party": " ", "grade": "K"}, {"party": "SAMPLE", "grade": ""}):
+            assert client.post("/loads", json={"plate": "AB12", **missing}).status_code == 422, missing
+        assert client.get("/loads").json()["loads"] == []
         assert client.get("/loads/nothing_here").status_code == 404
         assert client.post("/loads/nothing_here/sets").status_code == 404
         assert client.put("/loads/nothing_here/sets/1/video", json={"count": 1}).status_code == 404
@@ -897,9 +1018,9 @@ def _export_body(**changes) -> dict:
     body = {
         "logs": [{"diameter_cm": 27.4}, {"diameter_cm": 31.9, "estimated": True}],
         "log_length_m": 3.8,
-        "vehicle": "TN 69 BU 8041",
-        "party": "Green Lam",
-        "date": "18.12.2026",
+        "vehicle": "TN 01 AB 1234",
+        "party": "Sample Timber",
+        "date": "15.01.2026",
     }
     return {**body, **changes}
 
@@ -913,7 +1034,7 @@ def test_the_page_can_download_its_logs_as_an_excel_sheet_with_rounded_girths(tm
     assert resp.status_code == 200, resp.text
     assert resp.headers["content-type"].startswith(
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    assert resp.headers["content-disposition"] == 'attachment; filename="8041. 18.12.2026.xlsx"'
+    assert resp.headers["content-disposition"] == 'attachment; filename="1234. 15.01.2026.xlsx"'
     # Girths 86 and 100 cm (27.4 and 31.9 cm across), so the volume is that of the rounded girths.
     expected = (86 * 86 + 100 * 100) * 3.8 / 160000 * 35.315
     assert resp.headers["x-total-cft"] == f"{expected:.2f}"
@@ -958,7 +1079,7 @@ def test_a_log_one_photo_misreads_is_corrected_from_the_other_photos_of_the_load
     with TestClient(app) as client:
         load_id = _new_load(client, sets=3)
         for number, (session, marks) in enumerate((("size_one", grid), ("size_two", misread), ("size_three", grid)), 1):
-            _upload_rear(client, session)
+            _upload_rear(client, session, shade=30 * number)
             saved = client.post(
                 "/corrections/rear",
                 json={"session_id": session, "marks": marks, "removed_log_ids": [], "cm_per_px": 0.5, "log_length_m": 3.8},
@@ -991,7 +1112,7 @@ def test_a_person_can_choose_the_size_of_a_log_the_photos_disagree_about(tmp_pat
     with TestClient(app) as client:
         load_id = _new_load(client, sets=3)
         for number, (session, marks) in enumerate((("pick_one", grid), ("pick_two", small), ("pick_three", large)), 1):
-            _upload_rear(client, session)
+            _upload_rear(client, session, shade=30 * number)
             saved = client.post(
                 "/corrections/rear",
                 json={"session_id": session, "marks": marks, "removed_log_ids": [], "cm_per_px": 0.5, "log_length_m": 3.8},

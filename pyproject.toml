@@ -8,6 +8,7 @@ requires-python = ">=3.11"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = ["login: runs with the login switched on"]
 
 [tool.ruff]
 target-version = "py311"

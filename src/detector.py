@@ -6,9 +6,10 @@ from dataclasses import dataclass
 import errno
 import hashlib
 import logging
+import math
 from pathlib import Path
 import threading
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import cv2
 import numpy as np
@@ -16,12 +17,16 @@ import supervision as sv
 import torch
 
 try:
+    from src.sam_decoder import decode_near_points
     from src.schemas import AppConfig
 except ImportError:  # pragma: no cover - supports running with src/ on sys.path
+    from sam_decoder import decode_near_points
     from schemas import AppConfig
 
 logger = logging.getLogger(__name__)
 
+_FAINT_BOX_CONFIDENCE = 0.002  # see faint_boxes: a hint of where round things are, never a count
+_SAM_WINDOW_MAX = 0.8  # of the mask's side: a larger window leaves too little outside to mark a piece as too large
 _SAM_POINTS_PER_CALL = 32  # SAM prompts per call; bounds the memory of the masks (see masks_at_points)
 
 VALID_ROLES = ("timber", "grapple", "rear_log_end")
@@ -291,6 +296,7 @@ class TimberDetector:
 
         self._infer_lock = threading.Lock()
         self._active_prompts: Optional[tuple[str, ...]] = None
+        self._builtin_vocabulary: Optional[tuple[torch.Tensor, int, Any]] = None
         self.detector_model: Any = None
         self.sam_model: Any = None
         self.sam_is_fastsam: bool = False
@@ -343,6 +349,10 @@ class TimberDetector:
                 f"Could not load zero-shot detector '{yolo_weights}': {last_exc}"
             ) from last_exc
 
+        core = getattr(self.detector_model, "model", None)
+        features = getattr(core, "txt_feats", None)
+        if isinstance(features, torch.Tensor):  # kept because setting our own prompts replaces it
+            self._builtin_vocabulary = (features.detach().clone(), int(core.model[-1].nc), core.names)
         self._init_sam_model()
 
     def _init_sam_model(self) -> None:
@@ -427,6 +437,85 @@ class TimberDetector:
         if self.is_fp16:
             kwargs["half"] = True
         return self.detector_model.predict(**kwargs)
+
+    def faint_boxes(self, image_bgr: np.ndarray) -> Optional[np.ndarray]:
+        """Every box the open-vocabulary model has the faintest reason to draw, as (N, 4) xyxy.
+
+        Uses the everyday words the weights ship with, not our prompts: our log-end prompts draw almost
+        nothing on real yard photos, while round everyday things (apple, clock, orange) light up on log
+        ends. Only good for finding where a crowd of round things is. None when it cannot be asked.
+        """
+        if self._builtin_vocabulary is None:
+            return None
+        features, count, names = self._builtin_vocabulary
+        try:
+            with self._infer_lock:
+                core = self.detector_model.model
+                self._active_prompts = None  # the next prompted call sets its own words again
+                core.txt_feats = features.to(next(core.parameters()).device)
+                core.model[-1].nc = count
+                core.names = names
+                self.detector_model.predictor = None
+                results = self._predict_detector(image_bgr, conf=_FAINT_BOX_CONFIDENCE)
+                if not results or results[0].boxes is None:
+                    return np.empty((0, 4), dtype=np.float32)
+                return results[0].boxes.xyxy.detach().cpu().numpy().astype(np.float32).reshape(-1, 4)
+        except Exception as exc:  # the circle finders can still count the photo
+            logger.warning("Looking for the stack failed: %s", exc)
+            return None
+
+    def mask_logits_at_points(
+        self, image_bgr: np.ndarray, points_xy: list[tuple[float, float]], reach_px: Optional[float] = None
+    ) -> Iterator[tuple[int, np.ndarray, np.ndarray, float]]:
+        """SAM's coarse answers for many points on one image: ``(point index, logits, scores, scale)``.
+
+        ``logits`` is (3, 256, 256), three readings of the point from part to whole, positive inside;
+        ``scale`` is mask size / image size. The image is encoded once and the masks are never blown up to
+        photo size, so this suits hundreds of points where ``masks_at_points`` suits a few dozen. With
+        ``reach_px`` a mask is drawn only that far round its point, and all beyond counts as inside: a piece
+        that runs out of the drawn part comes out far too large for anything looked for. Yields
+        nothing when SAM is not loaded (or is the FastSAM fallback). Read it to the end or close it: the
+        models are locked meanwhile.
+        """
+        if self.sam_model is None or self.sam_is_fastsam or not points_xy:
+            return
+        with self._infer_lock:
+            if self.sam_model.predictor is None:  # ultralytics builds it on the first prediction
+                self.sam_model.predict(
+                    np.zeros((64, 64, 3), dtype=np.uint8), points=[[32.0, 32.0]], labels=[1],
+                    device=self.device, verbose=False,
+                )
+            predictor = self.sam_model.predictor
+            try:
+                predictor.set_image(np.ascontiguousarray(image_bgr))
+                model, embedded = predictor.model, predictor.features
+                side = float(model.image_encoder.img_size)
+                shrink = side / float(max(image_bgr.shape[:2]))
+                grid = embedded.shape[-1]
+                cell = side / grid
+                window = grid if reach_px is None else math.ceil(2.0 * reach_px * shrink / cell) + 2
+                if window > _SAM_WINDOW_MAX * grid:
+                    window = grid
+                for start in range(0, len(points_xy), _SAM_POINTS_PER_CALL):
+                    chunk = points_xy[start : start + _SAM_POINTS_PER_CALL]
+                    points = torch.tensor(chunk, dtype=embedded.dtype, device=embedded.device)[:, None] * shrink
+                    labels = torch.ones((len(chunk), 1), dtype=torch.int32, device=embedded.device)
+                    with torch.inference_mode():
+                        sparse, dense = model.prompt_encoder(points=(points, labels), boxes=None, masks=None)
+                        logits, scores, corners = decode_near_points(
+                            model.mask_decoder, embedded, model.prompt_encoder.get_dense_pe(),
+                            sparse, dense[:1], points[:, 0] / cell, window,
+                        )
+                    small, marks = logits.float().cpu().numpy(), scores.float().cpu().numpy()
+                    zoom = small.shape[-1] // window
+                    for offset, (left, top) in enumerate((corners * zoom).tolist()):
+                        mask = small[offset]
+                        if window < grid:
+                            mask = np.ones((len(mask), grid * zoom, grid * zoom), dtype=np.float32)
+                            mask[:, top : top + window * zoom, left : left + window * zoom] = small[offset]
+                        yield start + offset, mask, marks[offset], shrink * zoom / cell
+            finally:
+                predictor.reset_image()
 
     def masks_at_points(
         self,

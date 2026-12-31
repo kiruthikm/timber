@@ -32,4 +32,16 @@ jobs:
           pip install -r requirements.txt
 
       - name: Run pytest
-        run: pytest -v
+        shell: bash   # with pipefail, so a failed test still fails the check
+        run: pytest -v -ra --tb=short 2>&1 | tee pytest.txt
+
+      - name: Name the failed tests on the page of the check
+        if: failure()
+        run: |
+          [ -f pytest.txt ] || exit 0
+          grep -E '^(FAILED|ERROR) ' pytest.txt | cut -c1-400 | head -60 > failed.txt || true
+          [ -s failed.txt ] || tail -n 30 pytest.txt > failed.txt
+          split -l 8 failed.txt part_
+          for part in part_*; do
+            echo "::error title=Failed tests::$(sed -e 's/%/%25/g' "$part" | awk '{printf "%s%%0A", $0}')"
+          done

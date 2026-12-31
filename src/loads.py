@@ -17,19 +17,20 @@ instead, and older logs that can no longer be found are reported.
 from __future__ import annotations
 
 import json
-import os
+import logging
 import re
-import tempfile
-import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Callable, ContextManager, Literal, Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
 from src.photo_quality import PhotoCheck
 from src.size_consensus import SizeFix
+from src.storage import LOADS, RecordStore
+
+logger = logging.getLogger(__name__)
 
 MAX_SETS = 200
 MAX_SIZE_PICKS = 500
@@ -37,7 +38,7 @@ _ID_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
 _PLATE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 -]{0,19}$")
 
 PhotoScope = Literal["cumulative", "set_only"]
-SetStatus = Literal["ok", "mismatch", "no_video", "no_photo", "empty", "check_photo"]
+SetStatus = Literal["ok", "mismatch", "no_video", "no_photo", "covered", "empty", "check_photo"]
 LoadStatus = Literal["empty", "in_progress", "needs_review", "ok"]
 
 
@@ -49,12 +50,24 @@ class SetNotFound(LookupError):
     """The load has no set with this number."""
 
 
+class LoadSigned(RuntimeError):
+    """The load is signed off, so nothing in it may change until it is reopened."""
+
+
 class SetVideo(BaseModel):
     """The bay camera's count of the logs loaded in one set."""
 
     count: int = Field(ge=0, le=100000)
     source: Literal["manual", "session"] = "manual"
     session_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_.-]+$")
+
+
+class HandCheck(BaseModel):
+    """What a person changed in the app's own marks of a photo."""
+
+    kept: int = Field(ge=0)  # found by the app and left in
+    added: int = Field(ge=0)  # missed by the app
+    removed: int = Field(ge=0)  # marked by the app, but no log
 
 
 class SetPhoto(BaseModel):
@@ -64,6 +77,7 @@ class SetPhoto(BaseModel):
     count: int = Field(ge=0, le=100000)  # logs in the photo (the whole stack so far if cumulative)
     volume_cft: Optional[float] = Field(default=None, ge=0.0)
     checked: bool = False  # True once a person has saved the checked count for this photo
+    hand_check: Optional[HandCheck] = None  # None until checked, and for photos checked before this was kept
     scale_source: Optional[str] = None
     checks: list[PhotoCheck] = Field(default_factory=list)  # what was wrong with the photo itself (blur, dark, ...)
 
@@ -135,6 +149,65 @@ class SizePick(BaseModel):
     diameter_px: float = Field(gt=0.0)  # the chosen size, in that photo's pixels
 
 
+class StackScale(BaseModel):
+    """The scale of a stack's photo from one of its logs, measured with a tape."""
+
+    session_id: str = Field(pattern=r"^[A-Za-z0-9_.-]+$")  # the photo it belongs to
+    girth_cm: float = Field(gt=0.0)
+    cm_per_px: float = Field(gt=0.0)
+    x: float
+    y: float
+
+
+LengthSource = Literal["preset", "typed", "measured"]  # a usual length, typed by a person, from a side photo
+
+
+class BoardSpot(BaseModel):
+    """One square of the size board in a side photo."""
+
+    x: float
+    y: float
+    side_px: float = Field(gt=0.0)
+    ratio: float  # shorter / longer side: 1 when it faces the camera
+
+
+class SidePhoto(BaseModel):
+    """A photo of the side of a stack, to measure a log's length in."""
+
+    photo_id: str = Field(pattern=r"^[A-Za-z0-9_.-]+$")
+    width: int
+    height: int
+    board: list[BoardSpot] = Field(default_factory=list)
+
+
+class StackLength(BaseModel):
+    """The length of a stack's logs, when it is not simply the load's."""
+
+    length_m: float = Field(ge=0.3, le=30.0)
+    source: LengthSource
+    margin_cm: Optional[int] = None  # only for a measured length
+    ends: Optional[tuple[tuple[float, float], tuple[float, float]]] = None  # where it was measured in the side photo
+
+
+class LogLength(BaseModel):
+    """The length of one log that differs from its stack; the log is known by where its ring is."""
+
+    x: float
+    y: float
+    length_m: float = Field(ge=0.3, le=30.0)
+
+    def is_at(self, x: float, y: float) -> bool:
+        return abs(self.x - x) < 0.01 and abs(self.y - y) < 0.01
+
+
+class ExtraLog(BaseModel):
+    """A log the photo does not show."""
+
+    length_m: Optional[float] = Field(default=None, ge=0.3, le=30.0)  # None: as long as its stack
+
+    girth_cm: Optional[int] = Field(default=None, ge=10, le=500)  # by tape; None: the middle size of the stack
+
+
 class LoadSet(BaseModel):
     """One round of loading."""
 
@@ -143,6 +216,51 @@ class LoadSet(BaseModel):
     photo: Optional[SetPhoto] = None
     match: Optional[SetMatch] = None  # this photo against the one before it (cumulative loads)
     sizes: Optional[SizeCheck] = None  # this photo's log sizes against the other photos (cumulative loads)
+    hand_count: Optional[int] = Field(default=None, ge=0, le=100000)  # counted on the truck, to check the sheet
+    scale: Optional[StackScale] = None  # when the photo has no size board
+    extra_logs: list[ExtraLog] = Field(default_factory=list, max_length=100)
+    length: Optional[StackLength] = None  # None: the load's length
+    log_lengths: list[LogLength] = Field(default_factory=list, max_length=1000)
+    side_photo: Optional[SidePhoto] = None
+
+
+class LoadTally(BaseModel):
+    """What the team's tally sheet says about the whole load. The sheet does not say which stack a log is in."""
+
+    filename: str
+    logs: int = Field(ge=1)
+    total_cft: float = Field(ge=0.0)
+    mean_girth_cm: Optional[float] = Field(default=None, gt=0.0)  # None for tallies added before this was kept
+    warnings: list[str] = Field(default_factory=list)  # rows that were skipped
+
+
+class SheetLogRecord(BaseModel):
+    """One log as it was signed."""
+
+    stack: int
+    girth_cm: int
+    source: Literal["photo", "tape", "estimate"]
+    length_m: float
+    length_source: LengthSource
+    # Who marked it, and where its ring is in the stack's photo. None in sheets signed before this was kept.
+    marked_by: Optional[Literal["app", "person", "hidden"]] = None  # hidden: the photo does not show it
+    x: Optional[float] = None
+    y: Optional[float] = None
+
+
+class SignedSheet(BaseModel):
+    """The log sheet as it was signed, so later changes to settings or files cannot alter it."""
+
+    factor: float
+    logs: list[SheetLogRecord]
+
+
+class SignOff(BaseModel):
+    """Who said the sheet is right. The name is typed in; it proves nothing until people log in."""
+
+    name: str = Field(min_length=1, max_length=60)
+    at: str
+    sheet: Optional[SignedSheet] = None  # None for loads signed before the app measured logs
 
 
 class Load(BaseModel):
@@ -152,7 +270,13 @@ class Load(BaseModel):
     plate: str
     photo_scope: PhotoScope = "cumulative"
     notes: str = Field(default="", max_length=500)
+    party: str = Field(default="", max_length=60)
+    grade: str = Field(default="", max_length=30)
+    length_m: Optional[float] = Field(default=None, gt=0.0, le=30.0)  # for every stack and log without its own
+    length_source: LengthSource = "typed"
     created_at: str
+    tally: Optional[LoadTally] = None
+    signed: Optional[SignOff] = None
     sets: list[LoadSet] = Field(default_factory=list)
     size_picks: list[SizePick] = Field(default_factory=list, max_length=MAX_SIZE_PICKS)  # oldest first; a later pick wins
 
@@ -169,6 +293,7 @@ class SetResult(BaseModel):
     difference: Optional[int] = None  # photo minus video, over the sets compared together
     allowed_difference: Optional[int] = None
     covers: list[int] = Field(default_factory=list)  # set numbers compared together
+    covered_by: Optional[int] = None  # the later set whose photo also shows this set, which has no photo
     photo_checked: bool = False
     # How the new-log count was found: "match" (logs matched one by one with the earlier photo) or
     # "subtraction" (this photo's count minus the earlier photo's); None for the first photo.
@@ -232,12 +357,22 @@ def _checked_volume(item: LoadSet) -> Optional[float]:
     return round(photo.volume_cft * sizes.volume_ratio, 3)
 
 
+def _covered_result(waiting: SetResult, by: int) -> SetResult:
+    """A set with no photo of its own, once the photo of the later set ``by`` shows its logs."""
+    if waiting.video_count is None:
+        status, message = "no_video", f"No bay-camera count. The photo of set {by} shows this set's logs too."
+    else:
+        status, message = "covered", f"No photo of its own: counted together with set {by}, whose photo shows both."
+    return waiting.model_copy(update={"status": status, "message": message, "covered_by": by})
+
+
 def summarize_load(load: Load, tolerance_logs: int = 1, tolerance_pct: float = 5.0) -> LoadReport:
     """Compare the video and photo counts of every set and total the load.
 
     A set with a photo but no photo before it (cumulative) is compared with the video counts of
     every set since the last photo, because the photo cannot say which of those sets a log
-    belongs to. Such sets list each other in ``covers``.
+    belongs to. Such sets list each other in ``covers``, and the ones without a photo are ``covered``:
+    they no longer wait for one. When any of them has no camera count nothing is compared.
     """
     cumulative = load.photo_scope == "cumulative"
     results: list[SetResult] = []
@@ -258,7 +393,8 @@ def summarize_load(load: Load, tolerance_logs: int = 1, tolerance_pct: float = 5
         video = item.video.count if item.video else None
         if video is not None:
             video_total += video
-        group = pending + [item]
+        # A set-only photo says nothing about earlier sets, so only cumulative photos cover them.
+        group = pending + [item] if cumulative else [item]
         group_indexes = [s.index for s in group]
         group_video = [s.video.count for s in group if s.video]
 
@@ -277,6 +413,11 @@ def summarize_load(load: Load, tolerance_logs: int = 1, tolerance_pct: float = 5
                     )
                 )
             continue
+
+        if cumulative and pending:
+            # The stack has grown since, so a photo of those sets can no longer be taken; this one shows them.
+            for position in range(len(results) - len(pending), len(results)):
+                results[position] = _covered_result(results[position], item.index)
 
         saw_photo = True
         count = item.photo.count
@@ -357,13 +498,16 @@ def summarize_load(load: Load, tolerance_logs: int = 1, tolerance_pct: float = 5
                 )
             )
             continue
-        if not group_video:
+        uncounted = [s.index for s in group if s.video is None]
+        if uncounted:
+            # A partial camera total would agree or disagree by chance, so it is not compared at all.
+            which = f"{'set' if len(uncounted) == 1 else 'sets'} {', '.join(map(str, uncounted))}"
             results.append(
                 SetResult(
                     **base,
                     status="no_video",
                     video_count=video,
-                    message="No bay-camera count for this set, so the photo count cannot be cross-checked."
+                    message=f"No bay-camera count for {which}, so the photo count cannot be cross-checked."
                     + lost_note
                     + match_note,
                 )
@@ -401,7 +545,7 @@ def summarize_load(load: Load, tolerance_logs: int = 1, tolerance_pct: float = 5
         status: LoadStatus = "empty"
     elif to_review:
         status = "needs_review"
-    elif all(r.status == "ok" and r.photo_checked for r in results):
+    elif all(r.status == "covered" or (r.status == "ok" and r.photo_checked) for r in results):
         status = "ok"
     else:
         status = "in_progress"
@@ -450,30 +594,22 @@ def _slug(plate: str) -> str:
 
 
 class LoadStore:
-    """Loads saved as one JSON file each under ``<outputs>/loads``."""
+    """The loads in the app's database, each saved as one record."""
 
-    def __init__(self, outputs_dir: Path) -> None:
-        self.directory = Path(outputs_dir) / "loads"
-        self._lock = threading.RLock()
+    def __init__(self, records: RecordStore) -> None:
+        self._records = records
 
-    def _path(self, load_id: str) -> Path:
-        if not _ID_PATTERN.match(load_id):
-            raise LoadNotFound(load_id)
-        return self.directory / f"{load_id}.json"
+    def _changing(self) -> ContextManager[None]:
+        """Nobody else changes a load in between, here or in another copy of the app."""
+        return self._records.change(LOADS)
 
     def _write(self, load: Load) -> None:
-        self.directory.mkdir(parents=True, exist_ok=True)
-        path = self._path(load.load_id)
-        fd, tmp = tempfile.mkstemp(dir=self.directory, suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(load.model_dump_json(indent=2))
-            os.replace(tmp, path)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        self._records.put(LOADS, load.load_id, load.model_dump_json())
 
-    def create(self, plate: str, photo_scope: PhotoScope = "cumulative", notes: str = "") -> Load:
+    def create(
+        self, plate: str, photo_scope: PhotoScope = "cumulative", notes: str = "", party: str = "", sets: int = 0,
+        grade: str = "", length_m: Optional[float] = None, length_source: LengthSource = "typed",
+    ) -> Load:
         plate = plate.strip()
         if not _PLATE_PATTERN.match(plate):
             raise ValueError("The truck plate must be 1-20 letters, digits, spaces or dashes.")
@@ -483,29 +619,159 @@ class LoadStore:
             plate=plate,
             photo_scope=photo_scope,
             notes=notes.strip(),
+            party=party.strip(),
+            grade=grade.strip(),
+            length_m=length_m,
+            length_source=length_source,
+            sets=[LoadSet(index=i + 1) for i in range(sets)],
             created_at=now.isoformat(timespec="seconds"),
         )
-        with self._lock:
+        with self._changing():
             self._write(load)
         return load
 
     def get(self, load_id: str) -> Load:
-        path = self._path(load_id)
-        try:
-            return Load.model_validate_json(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            raise LoadNotFound(load_id) from None
+        body = self._records.get(LOADS, load_id) if _ID_PATTERN.match(load_id) else None
+        if body is None:
+            raise LoadNotFound(load_id)
+        return Load.model_validate_json(body)
 
     def all_loads(self) -> list[Load]:
-        if not self.directory.is_dir():
-            return []
         loads: list[Load] = []
-        for path in self.directory.glob("*.json"):
+        for load_id, body in self._records.all(LOADS).items():
             try:
-                loads.append(Load.model_validate_json(path.read_text(encoding="utf-8")))
-            except (OSError, ValueError):
-                continue  # a file that is not a load is not listed
+                loads.append(Load.model_validate_json(body))
+            except ValueError:
+                logger.error("Load %s is damaged and is not listed.", load_id)
         return sorted(loads, key=lambda item: item.created_at, reverse=True)
+
+    def get_open(self, load_id: str) -> Load:
+        """The load, if it may still be changed."""
+        load = self.get(load_id)
+        if load.signed is not None:
+            raise LoadSigned(f"This consignment was signed off by {load.signed.name}. Reopen it to make changes.")
+        return load
+
+    def _update(self, load_id: str, change: Callable[[Load], None]) -> Load:
+        with self._changing():
+            load = self.get_open(load_id)
+            change(load)
+            self._write(load)
+            return load
+
+    def set_tally(self, load_id: str, tally: Optional[LoadTally]) -> Load:
+        """Keep (or take out) the hand tally. Only for a signed load, so it cannot sway what is signed."""
+        with self._changing():
+            load = self.get(load_id)
+            if load.signed is None:
+                raise ValueError("Sign off the consignment first. The hand tally is compared afterwards.")
+            load.tally = tally
+            self._write(load)
+            return load
+
+    def set_details(self, load_id: str, details: dict[str, object]) -> Load:
+        """Change the ``party``, ``grade`` or ``length_m`` (with its ``length_source``) given."""
+
+        def change(load: Load) -> None:
+            for name in ("party", "grade", "length_m", "length_source"):
+                if name in details:
+                    value = details[name]
+                    setattr(load, name, value.strip() if isinstance(value, str) else value)
+
+        return self._update(load_id, change)
+
+    def sign_off(self, load_id: str, name: str, sheet_of: Callable[[Load], SignedSheet]) -> Load:
+        """Sign the load. ``sheet_of`` is asked under the lock; it raises ValueError while something is left to do."""
+
+        def change(load: Load) -> None:
+            sheet = sheet_of(load)
+            now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            load.signed = SignOff(name=name.strip(), at=now, sheet=sheet)
+
+        return self._update(load_id, change)
+
+    def reopen(self, load_id: str) -> Load:
+        with self._changing():
+            load = self.get(load_id)
+            load.signed = None
+            self._write(load)
+            return load
+
+    def remove_last_set(self, load_id: str, index: int) -> Load:
+        """Take out a set added by mistake: only the last one, and only while it is empty."""
+
+        def change(load: Load) -> None:
+            last = max(load.sets, key=lambda s: s.index, default=None)
+            if not any(s.index == index for s in load.sets):
+                raise SetNotFound(f"{load_id} set {index}")
+            if last is None or last.index != index:
+                raise ValueError("Only the last stack can be removed.")
+            if load.photo_scope == "set_only" and len(load.sets) == 1:
+                raise ValueError("A consignment has at least one stack.")
+            if last != LoadSet(index=index):
+                raise ValueError("This stack already has a photo or a count, so it cannot be removed.")
+            load.sets.remove(last)
+
+        return self._update(load_id, change)
+
+    def set_hand_count(self, load_id: str, index: int, count: Optional[int]) -> Load:
+        return self._update_set(load_id, index, lambda item: setattr(item, "hand_count", count))
+
+    def set_scale(self, load_id: str, index: int, scale: Optional[StackScale]) -> Load:
+        def change(item: LoadSet) -> None:
+            if scale is not None and (item.photo is None or item.photo.session_id != scale.session_id):
+                raise ValueError("The photo of this stack was changed. Choose the log again.")
+            item.scale = scale
+
+        return self._update_set(load_id, index, change)
+
+    def set_length(self, load_id: str, index: int, length: Optional[StackLength], photo_id: Optional[str] = None) -> Load:
+        """Give a stack its own length, or None for the load's. ``photo_id``: the side photo it was measured in."""
+
+        def change(item: LoadSet) -> None:
+            if photo_id is not None and (item.side_photo is None or item.side_photo.photo_id != photo_id):
+                raise ValueError("The side photo was changed. Tap both ends again.")
+            item.length = length
+
+        return self._update_set(load_id, index, change)
+
+    def set_side_photo(self, load_id: str, index: int, photo: SidePhoto) -> Load:
+        def change(item: LoadSet) -> None:
+            item.side_photo = photo
+            if item.length is not None and item.length.source == "measured":
+                item.length = None  # it was measured in the old photo
+
+        return self._update_set(load_id, index, change)
+
+    def set_log_length(self, load_id: str, index: int, session_id: str, x: float, y: float, length_m: Optional[float]) -> Load:
+        """Give one log its own length, or None to take it back."""
+
+        def change(item: LoadSet) -> None:
+            if item.photo is None or item.photo.session_id != session_id:
+                raise ValueError("The photo of this stack was changed. Choose the log again.")
+            item.log_lengths = [own for own in item.log_lengths if not own.is_at(x, y)]
+            if length_m is not None:
+                item.log_lengths.append(LogLength(x=x, y=y, length_m=length_m))
+
+        return self._update_set(load_id, index, change)
+
+    def add_extra_log(self, load_id: str, index: int, log: ExtraLog) -> Load:
+        def change(item: LoadSet) -> None:
+            if item.photo is None or not item.photo.checked:
+                raise ValueError("Check the marks of this stack first.")
+            if len(item.extra_logs) >= 100:
+                raise ValueError("This stack has too many logs added by hand. Take a better photo.")
+            item.extra_logs.append(log)
+
+        return self._update_set(load_id, index, change)
+
+    def remove_extra_log(self, load_id: str, index: int, position: int) -> Load:
+        def change(item: LoadSet) -> None:
+            if not 0 <= position < len(item.extra_logs):
+                raise ValueError("That log is no longer on the sheet.")
+            del item.extra_logs[position]
+
+        return self._update_set(load_id, index, change)
 
     def require_set(self, load_id: str, index: int) -> Load:
         """The load, if it exists and has set ``index``; used to reject a bad request early."""
@@ -515,8 +781,8 @@ class LoadStore:
         return load
 
     def add_set(self, load_id: str) -> LoadSet:
-        with self._lock:
-            load = self.get(load_id)
+        with self._changing():
+            load = self.get_open(load_id)
             if len(load.sets) >= MAX_SETS:
                 raise ValueError(f"A load can have at most {MAX_SETS} sets.")
             item = LoadSet(index=max((s.index for s in load.sets), default=0) + 1)
@@ -525,8 +791,8 @@ class LoadStore:
             return item
 
     def _update_set(self, load_id: str, index: int, change) -> Load:
-        with self._lock:
-            load = self.get(load_id)
+        with self._changing():
+            load = self.get_open(load_id)
             for item in load.sets:
                 if item.index == index:
                     change(item)
@@ -549,6 +815,8 @@ class LoadStore:
             item.photo = photo
             item.match = None  # it described the old photo
             item.sizes = None
+            item.scale = None
+            item.log_lengths = []
 
         return self._update_set(load_id, index, change)
 
@@ -562,24 +830,35 @@ class LoadStore:
 
     def set_size_picks(self, load_id: str, picks: list[SizePick]) -> Load:
         """Replace the sizes a person chose for the load's flagged logs (the newest MAX_SIZE_PICKS are kept)."""
-        with self._lock:
-            load = self.get(load_id)
+        with self._changing():
+            load = self.get_open(load_id)
             load.size_picks = list(picks)[-MAX_SIZE_PICKS:]
             self._write(load)
             return load
 
+    def sets_using_photo(self, session_id: str) -> list[tuple[Load, int]]:
+        """Every load and set number whose photo is this session."""
+        return [
+            (load, item.index)
+            for load in self.all_loads()
+            for item in load.sets
+            if item.photo is not None and item.photo.session_id == session_id
+        ]
+
     def update_photo_by_session(
-        self, session_id: str, count: int, volume_cft: Optional[float], checked: bool
+        self, session_id: str, count: int, volume_cft: Optional[float], checked: bool, hand_check: Optional[HandCheck] = None
     ) -> list[tuple[str, int]]:
         """Give every set whose photo is this session the new count (a checked count, usually)."""
         updated: list[tuple[str, int]] = []
-        with self._lock:
+        with self._changing():
             for load in self.all_loads():
+                if load.signed is not None:
+                    continue
                 changed = False
                 for item in load.sets:
                     if item.photo is not None and item.photo.session_id == session_id:
                         item.photo = item.photo.model_copy(
-                            update={"count": count, "volume_cft": volume_cft, "checked": checked}
+                            update={"count": count, "volume_cft": volume_cft, "checked": checked, "hand_check": hand_check}
                         )
                         changed = True
                         updated.append((load.load_id, item.index))

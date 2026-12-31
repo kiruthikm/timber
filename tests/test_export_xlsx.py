@@ -73,15 +73,15 @@ def test_a_diameter_that_is_not_a_size_is_refused(bad: float) -> None:
 def test_sheet_has_the_layout_of_the_tally_sheet_and_uses_the_rounded_girth() -> None:
     diameters = [27.4, 31.9, 20.8]
     sheet = build_log_sheet(
-        [SheetLog(d) for d in diameters], 3.8, vehicle="TN 69 BU 8041", party="Green Lam", date_text="18.12.2026"
+        [SheetLog(d) for d in diameters], 3.8, vehicle="TN 01 AB 1234", party="Sample Timber", date_text="15.01.2026"
     )
     name, cells = _read(sheet.content)
 
-    assert name == "8041"
-    assert sheet.filename == "8041. 18.12.2026.xlsx"
-    assert cells["A1"][0] == "Green Lam"
-    assert cells["D1"][0] == "TN69BU8041"
-    assert cells["F1"][0] == "18.12.2026"
+    assert name == "1234"
+    assert sheet.filename == "1234. 15.01.2026.xlsx"
+    assert cells["A1"][0] == "Sample Timber"
+    assert cells["D1"][0] == "TN01AB1234"
+    assert cells["F1"][0] == "15.01.2026"
     assert [cells[f"{c}2"][0] for c in "ABCDEFG"] == ["SR NO", "LOG NO", "LEN", "GIRTH", "ICBM", "JAS CBM", "CFT"]
     assert "H2" not in cells  # no NOTE column when every size is measured
 
@@ -139,12 +139,12 @@ def test_a_correction_factor_is_written_in_a_cell_and_multiplies_every_volume() 
 
 
 def test_file_name_is_the_last_digits_of_the_truck_and_the_date() -> None:
-    assert sheet_filename("TN69BU8041", "18.12.2026") == "8041. 18.12.2026.xlsx"
-    assert sheet_filename("tn 69 bu 8041", "18.12.2026") == "8041. 18.12.2026.xlsx"
-    assert sheet_filename("TN69BU", "18.12.2026") == "TN69BU. 18.12.2026.xlsx"
-    assert sheet_filename("", "18.12.2026") == "Logs. 18.12.2026.xlsx"
+    assert sheet_filename("TN01AB1234", "15.01.2026") == "1234. 15.01.2026.xlsx"
+    assert sheet_filename("tn 01 ab 1234", "15.01.2026") == "1234. 15.01.2026.xlsx"
+    assert sheet_filename("TN01AB", "15.01.2026") == "TN01AB. 15.01.2026.xlsx"
+    assert sheet_filename("", "15.01.2026") == "Logs. 15.01.2026.xlsx"
     today = date.today().strftime("%d.%m.%Y")
-    assert sheet_filename("TN69BU8041", "") == f"8041. {today}.xlsx"
+    assert sheet_filename("TN01AB1234", "") == f"1234. {today}.xlsx"
 
 
 def test_file_name_cannot_carry_a_path_or_characters_windows_refuses() -> None:
@@ -162,11 +162,11 @@ def test_text_typed_by_the_user_is_stored_as_text_never_as_a_formula() -> None:
 
 
 def test_control_characters_in_the_header_do_not_corrupt_the_file() -> None:
-    sheet = build_log_sheet([SheetLog(27.4)], 3.8, party="Green\x00Lam\x1f", vehicle="TN69\x08BU8041")
+    sheet = build_log_sheet([SheetLog(27.4)], 3.8, party="Sample\x00Timber\x1f", vehicle="TN01\x08AB1234")
     _, cells = _read(sheet.content)
 
-    assert cells["A1"][0] == "Green Lam"
-    assert cells["D1"][0] == "TN69BU8041"
+    assert cells["A1"][0] == "Sample Timber"
+    assert cells["D1"][0] == "TN01AB1234"
 
 
 @pytest.mark.parametrize(
@@ -180,7 +180,7 @@ def test_a_sheet_with_nothing_to_work_from_is_refused(kwargs: dict) -> None:
 
 
 def test_a_whole_truck_fits_on_one_sheet_in_order() -> None:
-    diameters = [20.0 + (i % 13) for i in range(206)]  # as many logs as the 8041 sheet has
+    diameters = [20.0 + (i % 13) for i in range(206)]  # as many logs as a long sheet has
     sheet = build_log_sheet([SheetLog(d) for d in diameters], 3.8)
     _, cells = _read(sheet.content)
 
@@ -191,7 +191,7 @@ def test_a_whole_truck_fits_on_one_sheet_in_order() -> None:
 
 def test_the_table_on_the_page_uses_the_same_figures_as_the_sheet() -> None:
     """The page shows the sheet as it will download, so its copy of the arithmetic must not drift."""
-    page = (Path(__file__).resolve().parent.parent / "src" / "static" / "index.html").read_text(encoding="utf-8")
+    page = (Path(__file__).resolve().parent.parent / "src" / "static" / "phone" / "tools.js").read_text(encoding="utf-8")
 
     def constant(name: str) -> float:
         found = re.search(rf"const {name} = ([0-9.]+);", page)
@@ -201,7 +201,6 @@ def test_the_table_on_the_page_uses_the_same_figures_as_the_sheet() -> None:
     assert constant("SHEET_ICBM_DIVISOR") == ICBM_DIVISOR
     assert constant("SHEET_JAS_DIVISOR") == JAS_DIVISOR
     assert constant("SHEET_CFT_PER_CBM") == CFT_PER_CBM
-    assert f'SHEET_ESTIMATED_NOTE = "{ESTIMATED_NOTE}"' in page
-    # The girth is rounded the way round_girth_cm does it, and the headings are the sheet's own.
+    # The girth is rounded the way round_girth_cm does it.
     assert "Math.floor(Math.PI * item.cm + 0.5)" in page
-    assert '["SR NO", "LOG NO", "LEN", "GIRTH", "ICBM", "JAS CBM", "CFT"]' in page
+    assert "girth * girth * length / SHEET_ICBM_DIVISOR * factor" in page

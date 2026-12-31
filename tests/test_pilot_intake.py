@@ -73,11 +73,11 @@ def test_a_truck_goes_through_the_real_api_set_by_set(tmp_path: Path) -> None:
     folder = _folder(tmp_path, "1,4,set1.mp4,set1.jpg,board on top\n2,2,,set2.jpg,\n3,3,,,no photo this time\n")
     (folder / "set1.mp4").write_bytes(_encode_dummy_mp4_bytes(tmp_path, num_frames=3))
     (folder / "set1.jpg").write_bytes(_encode_dummy_jpg_bytes())
-    (folder / "set2.jpg").write_bytes(_encode_dummy_jpg_bytes())
+    (folder / "set2.jpg").write_bytes(_encode_dummy_jpg_bytes(shade=90))
     messages: list[str] = []
 
     with TestClient(app) as client:
-        outcome = pi.run_intake(client, folder, "TN01AB1234", say=messages.append)
+        outcome = pi.run_intake(client, folder, "TN01AB1234", party="A", grade="K", say=messages.append)
 
         data = client.get(f"/loads/{outcome['load_id']}").json()
         assert [s["index"] for s in data["sets"]] == [1, 2, 3]
@@ -105,7 +105,7 @@ def test_a_file_the_server_refuses_is_reported_and_the_rest_carry_on(tmp_path: P
     (folder / "set2.jpg").write_bytes(_encode_dummy_jpg_bytes())
 
     with TestClient(app) as client:
-        outcome = pi.run_intake(client, folder, "TN01AB1234", say=lambda *_: None)
+        outcome = pi.run_intake(client, folder, "TN01AB1234", party="A", grade="K", say=lambda *_: None)
 
     assert "HTTP 400" in outcome["sets"][0]["problems"][0]
     assert outcome["sets"][1]["photo_total"] == 4 and outcome["sets"][1]["problems"] == []
@@ -116,11 +116,11 @@ def test_an_existing_load_can_be_continued_and_an_unknown_one_is_an_error(tmp_pa
     cfg = _build_test_config(tmp_path)
     app = create_app(config=cfg, detector=_StubApiDetector())  # type: ignore[arg-type]
     folder = _folder(tmp_path, "1,4,,set1.jpg,\n2,4,,set2.jpg,\n")
-    for name in ("set1.jpg", "set2.jpg"):
-        (folder / name).write_bytes(_encode_dummy_jpg_bytes())
+    for name, shade in (("set1.jpg", 60), ("set2.jpg", 90)):
+        (folder / name).write_bytes(_encode_dummy_jpg_bytes(shade=shade))
 
     with TestClient(app) as client:
-        first = pi.run_intake(client, folder, "TN01AB1234", say=lambda *_: None)
+        first = pi.run_intake(client, folder, "TN01AB1234", party="A", grade="K", say=lambda *_: None)
         again = pi.run_intake(client, folder, "TN01AB1234", load_id=first["load_id"], say=lambda *_: None)
         assert again["load_id"] == first["load_id"]
         assert len(client.get(f"/loads/{first['load_id']}").json()["sets"]) == 2  # no extra sets
@@ -170,11 +170,32 @@ def test_the_hand_counts_are_written_in_the_layout_the_study_report_reads(tmp_pa
     assert (tmp_path / "pilot_truth.csv").read_text(encoding="utf-8").splitlines()[0] == "load_id,set,true_logs,tape_cft,note"
 
 
+@pytest.mark.login
+def test_the_intake_signs_in_with_an_office_account(tmp_path: Path, monkeypatch) -> None:
+    app = create_app(config=_build_test_config(tmp_path), detector=_StubApiDetector())  # type: ignore[arg-type]
+    office = TestClient(app, base_url="http://localhost:8000", client=("127.0.0.1", 50000))
+    assert office.post("/setup", json={"name": "Asha", "password": "teak-and-rope"}).status_code == 200
+    assert office.post("/people", json={"name": "Ravi", "password": "nine-tall-pines", "role": "yard"}).status_code == 200
+    folder = _folder(tmp_path, "1,4,,set1.jpg,\n")
+    (folder / "set1.jpg").write_bytes(_encode_dummy_jpg_bytes())
+
+    for name, password, message in (("", "", "--name"), ("Asha", "wrong", "Could not sign in"), ("Ravi", "nine-tall-pines", "office account")):
+        monkeypatch.setenv("TIMBER_PASSWORD", password or "x")
+        with pytest.raises(RuntimeError, match=message):
+            pi.sign_in(TestClient(app, base_url="http://localhost:8000"), name)
+
+    monkeypatch.setenv("TIMBER_PASSWORD", "teak-and-rope")
+    client = TestClient(app, base_url="http://localhost:8000")
+    pi.sign_in(client, "Asha")
+    outcome = pi.run_intake(client, folder, "TN01AB1234", party="A", grade="K", say=lambda _text: None)
+    assert outcome["sets"][0]["photo_total"] == 4 and not outcome["sets"][0]["problems"]
+
+
 def test_the_command_prints_a_template_rejects_a_bad_folder_and_writes_its_files(tmp_path: Path, capsys, monkeypatch) -> None:
     assert pi.main(["--template"]) == 0
     assert capsys.readouterr().out.startswith("set,hand_count,video_file,photo_file,note")
 
-    assert pi.main([str(tmp_path / "nowhere")]) == 2
+    assert pi.main([str(tmp_path / "nowhere"), "--party", "SAMPLE", "--grade", "K"]) == 2
     assert "Cannot read the pilot folder" in capsys.readouterr().out
 
     cfg = _build_test_config(tmp_path)
@@ -196,7 +217,9 @@ def test_the_command_prints_a_template_rejects_a_bad_folder_and_writes_its_files
                 return None
 
         monkeypatch.setattr(pi.httpx, "Client", _Wrapper)
-        assert pi.main([str(folder), "--tape-cft", "300"]) == 0
+        with pytest.raises(SystemExit):  # a load needs its party and grade
+            pi.main([str(folder), "--party", "SAMPLE"])
+        assert pi.main([str(folder), "--party", "SAMPLE", "--grade", "K", "--tape-cft", "300"]) == 0
 
     out = capsys.readouterr().out
     assert "Started load TN01AB1234_" in out and "Reference board found in 0 of 1 photos." in out and "Next: open" in out

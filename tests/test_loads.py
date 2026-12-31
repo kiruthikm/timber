@@ -21,6 +21,7 @@ from src.loads import (
     SizePick,
     summarize_load,
 )
+from tests.stores import load_store, records_in
 
 
 def _load(sets: list[LoadSet], scope: str = "cumulative") -> Load:
@@ -74,11 +75,27 @@ def test_a_set_with_no_photo_waits_and_the_next_photo_is_compared_with_every_set
     report = summarize_load(load)
 
     second, third = report.sets[1], report.sets[2]
-    assert second.status == "no_photo" and second.covers == [2]
+    assert second.status == "covered" and second.covered_by == 3 and second.covers == [2]
     # Photo 3 shows 20 new logs: sets 2 and 3 together, 12 + 8 from the camera.
     assert third.covers == [2, 3] and third.photo_new_count == 20 and third.status == "ok"
     assert "sets 2-3 together" in third.message
-    assert report.status == "in_progress" and "waiting for a photo" in report.message.lower()
+    # Set 2 cannot be photographed any more, so it must not hold the load back.
+    assert report.status == "ok" and "every set agrees" in report.message.lower()
+
+
+def test_a_skipped_photo_holds_the_load_only_until_a_later_photo_agrees() -> None:
+    last_skipped = summarize_load(_load([_set(1, 10, 10), _set(2, 12)]))
+    assert last_skipped.sets[1].status == "no_photo" and last_skipped.status == "in_progress"
+
+    unchecked = summarize_load(_load([_set(1, 10), _set(2, 12, 22, checked=False)]))
+    assert unchecked.status == "in_progress" and "not checked yet" in unchecked.message
+
+    wrong = summarize_load(_load([_set(1, 10), _set(2, 12, 30)]))
+    assert wrong.sets[0].status == "covered" and wrong.status == "needs_review"
+
+    # A photo of one set only says nothing about the set before it.
+    set_only = summarize_load(_load([_set(1, 10), _set(2, 12, 12)], scope="set_only"))
+    assert set_only.sets[0].status == "no_photo" and set_only.status == "in_progress"
 
 
 def test_a_cumulative_photo_with_fewer_logs_than_the_one_before_is_flagged() -> None:
@@ -94,6 +111,32 @@ def test_a_photo_without_a_camera_count_cannot_be_cross_checked() -> None:
 
     assert report.sets[0].status == "no_video" and report.sets[0].difference is None
     assert report.status == "in_progress" and "no camera count" in report.message
+
+
+@pytest.mark.parametrize(
+    ("sets", "missing"),
+    [
+        ([_set(1, 20), _set(2, None, 20)], "set 2"),  # the counts happen to be equal: not an agreement
+        ([_set(1), _set(2, 20, 40)], "set 1"),  # the counts differ: not a mismatch either
+        ([_set(1), _set(2, 20), _set(3, None, 60)], "sets 1, 3"),
+    ],
+)
+def test_sets_compared_together_need_a_camera_count_each(sets: list[LoadSet], missing: str) -> None:
+    report = summarize_load(_load(sets))
+
+    last = report.sets[-1]
+    assert last.status == "no_video" and last.difference is None
+    assert f"No bay-camera count for {missing}" in last.message
+    assert {r.status for r in report.sets} <= {"no_video", "covered"}  # nothing waits for a photo any more
+    assert last.photo_new_count == sets[-1].photo.count
+    assert report.status == "in_progress" and report.difference == 0 and report.sets_to_review == 0
+
+
+@pytest.mark.parametrize("skipped", [_set(1), _set(1, 10)])
+def test_a_set_only_photo_is_compared_with_its_own_set_and_no_other(skipped: LoadSet) -> None:
+    report = summarize_load(_load([skipped, _set(2, 12, 12)], scope="set_only"))
+
+    assert report.sets[1].status == "ok" and report.sets[1].covers == [2] and report.sets[1].difference == 0
 
 
 def test_the_load_is_not_ok_until_every_photo_count_has_been_checked_by_a_person() -> None:
@@ -244,7 +287,7 @@ def test_set_only_photos_never_use_a_match() -> None:
 
 
 def test_a_photos_quality_checks_are_kept_when_its_count_is_checked(tmp_path: Path) -> None:
-    store = LoadStore(tmp_path)
+    store = load_store(tmp_path)
     load = store.create("A1")
     store.add_set(load.load_id)
     blurry = PhotoCheck(code="blurry", severity="retake", message="The photo is blurry.")
@@ -258,7 +301,7 @@ def test_a_photos_quality_checks_are_kept_when_its_count_is_checked(tmp_path: Pa
 
 
 def test_replacing_a_photo_drops_its_stored_match(tmp_path: Path) -> None:
-    store = LoadStore(tmp_path)
+    store = load_store(tmp_path)
     load = store.create("A1")
     store.add_set(load.load_id)
     store.add_set(load.load_id)
@@ -280,7 +323,7 @@ def test_replacing_a_photo_drops_its_stored_match(tmp_path: Path) -> None:
 
 
 def test_the_store_creates_numbers_and_saves_sets(tmp_path: Path) -> None:
-    store = LoadStore(tmp_path)
+    store = load_store(tmp_path)
 
     load = store.create("tn 01 ab 1234", "cumulative", "  first truck ")
     assert load.load_id.startswith("TN-01-AB-1234_") and load.notes == "first truck" and load.sets == []
@@ -290,16 +333,15 @@ def test_the_store_creates_numbers_and_saves_sets(tmp_path: Path) -> None:
     store.set_photo(load.load_id, 2, SetPhoto(session_id="p2", count=22, volume_cft=230.5))
     store.set_video(load.load_id, 2, 13, session_id="vid_a")
 
-    again = LoadStore(tmp_path).get(load.load_id)  # a new store reads what was saved
+    again = load_store(tmp_path).get(load.load_id)  # a new store reads what was saved
     second = again.sets[1]
     assert second.video.count == 13 and second.video.source == "session" and second.video.session_id == "vid_a"
     assert second.photo.count == 22 and second.photo.volume_cft == 230.5 and second.photo.checked is False
     assert again.sets[0].video is None
-    assert not list((tmp_path / "loads").glob("*.tmp"))  # writes are atomic: no leftovers
 
 
 def test_the_store_updates_a_photo_by_session_when_the_count_is_checked(tmp_path: Path) -> None:
-    store = LoadStore(tmp_path)
+    store = load_store(tmp_path)
     first, second = store.create("A1"), store.create("B2")
     for load in (first, second):
         store.add_set(load.load_id)
@@ -316,7 +358,7 @@ def test_the_store_updates_a_photo_by_session_when_the_count_is_checked(tmp_path
 
 
 def test_the_store_rejects_bad_plates_unknown_loads_and_unknown_sets(tmp_path: Path) -> None:
-    store = LoadStore(tmp_path)
+    store = load_store(tmp_path)
     for bad in ("", "   ", "-AB", "A" * 21, "AB/12", "AB;12"):
         with pytest.raises(ValueError, match="plate"):
             store.create(bad)
@@ -336,16 +378,16 @@ def test_the_store_rejects_bad_plates_unknown_loads_and_unknown_sets(tmp_path: P
 
 
 def test_the_store_lists_loads_newest_first_and_skips_files_that_are_not_loads(tmp_path: Path) -> None:
-    store = LoadStore(tmp_path)
+    store = load_store(tmp_path)
     older = store.create("OLD1")
     newer = store.create("NEW2")
     # Same-second creation: make the order explicit.
     for load, stamp in ((older, "2026-12-19T09:00:00"), (newer, "2026-12-19T11:00:00")):
-        (store.directory / f"{load.load_id}.json").write_text(load.model_copy(update={"created_at": stamp}).model_dump_json(), encoding="utf-8")
-    (store.directory / "junk.json").write_text("{not json", encoding="utf-8")
+        store._write(load.model_copy(update={"created_at": stamp}))
+    records_in(tmp_path).put("loads", "junk", "{not json")
 
     assert [l.plate for l in store.all_loads()] == ["NEW2", "OLD1"]
-    assert LoadStore(tmp_path / "empty").all_loads() == []
+    assert load_store(tmp_path / "empty").all_loads() == []
 
 
 def _sizes(
@@ -413,7 +455,7 @@ def test_set_only_photos_have_no_size_check() -> None:
 
 
 def test_replacing_a_photo_drops_its_size_check_and_the_store_keeps_one(tmp_path: Path) -> None:
-    store = LoadStore(tmp_path)
+    store = load_store(tmp_path)
     load = store.create("A2")
     store.add_set(load.load_id)
     store.set_photo(load.load_id, 1, SetPhoto(session_id="one", count=10))
@@ -438,7 +480,7 @@ def test_a_size_a_person_chose_counts_towards_the_checked_volume() -> None:
 
 
 def test_the_store_keeps_the_sizes_a_person_chose_and_the_newest_when_there_are_too_many(tmp_path: Path) -> None:
-    store = LoadStore(tmp_path)
+    store = load_store(tmp_path)
     load = store.create("A3")
     picks = [SizePick(session_id="one", x=float(i), y=2.0, diameter_px=100.0 + i) for i in range(600)]
 
